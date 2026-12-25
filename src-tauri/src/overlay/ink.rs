@@ -5,13 +5,11 @@ use std::{cell::Cell, mem::ManuallyDrop};
 use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
-        Direct3D11::{
-            ID3D11Device, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
-        },
+        Direct3D11::*,
         DirectWrite::*,
         Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGISurface},
     },
-    core::{BOOL, HSTRING, Interface, Result, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, Result, w},
 };
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
@@ -22,6 +20,8 @@ pub type Rgb = [f32; 3];
 pub const WHITE: Rgb = [1.0; 3];
 
 const DPI: f32 = 96.0;
+/// The bit that marks right-to-left text in DWRITE_CLUSTER_METRICS.
+const RIGHT_TO_LEFT: u16 = 1 << 4;
 /// Room around each word for its shadow and overhanging letters, relative to the font size.
 const PADDING: f32 = 0.4;
 const SHADOW_BLUR: f32 = 0.07;
@@ -31,17 +31,34 @@ const SHADOW_PASSES: usize = 3;
 const MAX_SPRITE_SIZE: u32 = 8192;
 /// Distance of the viewer from a tilted sheet, relative to its width. Closer looks more dramatic.
 const VIEWING_DISTANCE: f32 = 0.95;
+/// Solid icons by Phosphor, MIT license. Typing the name of an icon draws it.
+const ICONS: &[u8] = include_bytes!("../../fonts/Phosphor-Fill.ttf");
+const ICONS_FAMILY: PCWSTR = w!("Phosphor-Fill");
+/// Each half the size of the one before.
+const SMALLER_VERSIONS: u32 = 5;
 /// Wide enough that single words never wrap.
 const UNLIMITED: f32 = 100_000.0;
 
 pub struct Ink {
     device: ID3D11Device,
     context: ID2D1DeviceContext,
-    fonts: IDWriteFactory,
+    fonts: IDWriteFactory5,
+    icons: Icons,
     brush: ID2D1SolidColorBrush,
     shadow: ID2D1Effect,
     /// Where on the canvas everything is drawn from.
     origin: Cell<[f32; 2]>,
+}
+
+/// The icon font, which is part of this program rather than installed.
+struct Icons {
+    collection: IDWriteFontCollection1,
+    _loader: Loader,
+}
+
+struct Loader {
+    fonts: IDWriteFactory5,
+    loader: IDWriteInMemoryFontFileLoader,
 }
 
 pub struct Canvas {
@@ -72,6 +89,9 @@ pub struct Sprite {
     pub width: f32,
     pub height: f32,
     padding: f32,
+    /// Where each letter ends, as a share of the width. One for the whole word if its letters
+    /// can't be told apart.
+    pub letters: Vec<f32>,
 }
 
 /// Where to draw a sprite: its top-left corner, and its size around its center.
@@ -92,10 +112,12 @@ impl Ink {
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let fonts: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             Ok(Self {
                 brush: context.CreateSolidColorBrush(&color(WHITE, 1.0), None)?,
                 shadow: context.CreateEffect(&CLSID_D2D1Shadow)?,
-                fonts: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                icons: Icons::new(&fonts)?,
+                fonts,
                 context,
                 device: gpu.device.clone(),
                 origin: Cell::default(),
@@ -121,7 +143,8 @@ impl Ink {
     pub fn font(&self, families: &[&str], weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<Font> {
         unsafe {
             let mut installed = None;
-            self.fonts.GetSystemFontCollection(&mut installed, false)?;
+            let fonts: IDWriteFactory = self.fonts.cast()?;
+            fonts.GetSystemFontCollection(&mut installed, false)?;
             let installed = created(installed)?;
             let family = families
                 .iter()
@@ -155,6 +178,30 @@ impl Ink {
         }
     }
 
+    /// A font whose words are the names of icons.
+    pub fn icon_font(&self, size: f32) -> Result<Font> {
+        let format = unsafe {
+            self.fonts.CreateTextFormat(
+                ICONS_FAMILY,
+                &self.icons.collection,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )?
+        };
+        Ok(Font {
+            format,
+            size,
+            space: 0.0,
+        })
+    }
+
+    pub fn icon(&self, name: &str, font: &Font) -> Result<Sprite> {
+        self.sprite(&format!("{name}-fill"), font)
+    }
+
     fn measure(
         &self,
         text: &str,
@@ -176,6 +223,7 @@ impl Ink {
         let (layout, metrics) = self.measure(text, &font.format)?;
         let padding = (font.size * PADDING).ceil();
         let (width, height) = (metrics.widthIncludingTrailingWhitespace, metrics.height);
+        let letters = letter_ends(text, &layout, width)?;
         let pixels =
             |length: f32| ((length + 2.0 * padding).ceil() as u32).clamp(1, MAX_SPRITE_SIZE);
         let size = D2D_SIZE_U {
@@ -217,7 +265,8 @@ impl Ink {
             // Let go of the word's bitmap, so it is freed along with the sprite.
             self.shadow.SetInput(0, None, true);
             Ok(Sprite {
-                text_view: self.view_of(&text)?,
+                letters,
+                text_view: self.smooth_view_of(&text)?,
                 shadow_view: self.view_of(&shadow)?,
                 text,
                 shadow,
@@ -225,6 +274,29 @@ impl Ink {
                 height,
                 padding,
             })
+        }
+    }
+
+    /// Lets shaders read a copy of a bitmap that comes with smaller versions of itself. They keep
+    /// words smooth when they are blurred or drawn small.
+    fn smooth_view_of(&self, bitmap: &ID2D1Bitmap1) -> Result<ID3D11ShaderResourceView> {
+        let (mut copy, mut view) = (None, None);
+        unsafe {
+            let texture: ID3D11Texture2D = bitmap.GetSurface()?.cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            desc.MipLevels = SMALLER_VERSIONS.min(desc.Width.min(desc.Height).ilog2()) + 1;
+            desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+            self.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = created(copy)?;
+            self.device
+                .CreateShaderResourceView(&copy, None, Some(&mut view))?;
+            let view = created(view)?;
+            let context = self.device.GetImmediateContext()?;
+            context.CopySubresourceRegion(&copy, 0, 0, 0, 0, &texture, 0, None);
+            context.GenerateMips(&view);
+            Ok(view)
         }
     }
 
@@ -383,11 +455,74 @@ impl Ink {
     }
 }
 
+impl Icons {
+    fn new(fonts: &IDWriteFactory5) -> Result<Self> {
+        unsafe {
+            let loader = Loader {
+                loader: fonts.CreateInMemoryFontFileLoader()?,
+                fonts: fonts.clone(),
+            };
+            fonts.RegisterFontFileLoader(&loader.loader)?;
+            let data = ICONS.as_ptr().cast();
+            let file = loader.loader.CreateInMemoryFontFileReference(
+                fonts,
+                data,
+                ICONS.len() as u32,
+                None,
+            )?;
+            let set = fonts.CreateFontSetBuilder()?;
+            set.AddFontFile(&file)?;
+            Ok(Self {
+                collection: fonts.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?,
+                _loader: loader,
+            })
+        }
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        // The factory is shared by the whole program and would keep the font forever.
+        let _ = unsafe { self.fonts.UnregisterFontFileLoader(&self.loader) };
+    }
+}
+
+/// Where each letter ends, as a share of the word's width.
+fn letter_ends(text: &str, layout: &IDWriteTextLayout, width: f32) -> Result<Vec<f32>> {
+    let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); text.encode_utf16().count()];
+    let mut count = 0;
+    unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count)? };
+    // Letters that join up, or run from right to left, only move as a whole.
+    let whole = width <= 0.0 || clusters.iter().any(|c| c._bitfield & RIGHT_TO_LEFT != 0);
+    if whole {
+        return Ok(vec![1.0]);
+    }
+    let mut ends: Vec<f32> = clusters[..count as usize]
+        .iter()
+        .scan(0.0, |end, cluster| {
+            *end += cluster.width;
+            Some(*end / width)
+        })
+        .collect();
+    // Exactly, or rounding would cut off what reaches past the last letter.
+    if let Some(last) = ends.last_mut() {
+        *last = 1.0;
+    }
+    Ok(ends)
+}
+
 impl Sprite {
     /// Including the padding, in pixels. The word is in the middle.
     pub fn bitmap_size(&self) -> [f32; 2] {
         let size = unsafe { self.text.GetPixelSize() };
         [size.width as f32, size.height as f32]
+    }
+
+    /// The left and right edge of a slice between two fractions of the word's width, in pixels
+    /// from the left of the bitmap. Outer edges include the padding.
+    pub fn slice(&self, from: f32, to: f32) -> [f32; 2] {
+        let ends = self.area(from, to).0;
+        [ends.left, ends.right]
     }
 
     /// The slice between two fractions of the word's width, in the bitmap and around the word.

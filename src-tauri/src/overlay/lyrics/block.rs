@@ -2,9 +2,13 @@
 
 use windows::core::Result;
 
-use super::{Font, Ink, Layout, Pose, Sprite};
+use super::{Ink, Look, Pose, Sprite, icons::icon_for};
 use crate::lyrics::{Word, is_unspaced};
 
+/// Between an icon and the word it belongs to, relative to the font size.
+pub const ICON_GAP: f32 = 0.12;
+/// Lines have a handful of icons. A hostile lyrics file could ask for far more.
+const MAX_ICONS: usize = 12;
 /// Words with no more letters than this are little ones such as "in" and "the".
 const SHORT_WORD: usize = 3;
 /// Lines with fewer words have no key word.
@@ -27,6 +31,9 @@ pub struct Placed {
     pub sprite: Sprite,
     pub x: f32,
     pub y: f32,
+    pub row: usize,
+    /// Beside the word, if the style has icons and there is one for it.
+    pub icon: Option<Sprite>,
     /// When it is sung.
     pub start: f32,
     /// Whether it is a little word such as "in".
@@ -34,6 +41,12 @@ pub struct Placed {
 }
 
 impl Placed {
+    /// How far the word reaches on both sides, with its icon.
+    pub fn edges(&self) -> [f32; 2] {
+        let icon = self.icon.as_ref().map_or(0.0, |icon| icon.width);
+        [self.x - icon, self.x + self.sprite.width]
+    }
+
     pub fn at(&self, x: f32, y: f32, scale: f32) -> Pose {
         Pose {
             x: self.x + x,
@@ -44,13 +57,8 @@ impl Placed {
 }
 
 impl Block {
-    pub fn new(
-        ink: &Ink,
-        font: &Font,
-        layout: &Layout,
-        words: &[Word],
-        width: f32,
-    ) -> Result<Self> {
+    pub fn new(ink: &Ink, look: &dyn Look, words: &[Word], width: f32) -> Result<Self> {
+        let (font, layout) = (look.font(), look.layout());
         let joined;
         let words = if layout.whole_words {
             joined = join_syllables(words);
@@ -63,24 +71,53 @@ impl Block {
             .iter()
             .map(|w| ink.sprite(&w.text, font))
             .collect::<Result<Vec<_>>>()?;
-        let widths: Vec<f32> = sprites.iter().map(|s| s.width).collect();
+        let mut icons_left = MAX_ICONS;
+        let icons = words
+            .iter()
+            .map(|w| {
+                let Some((font, name)) = look.icons().zip(icon_for(&w.text)) else {
+                    return Ok(None);
+                };
+                if icons_left == 0 {
+                    return Ok(None);
+                }
+                icons_left -= 1;
+                ink.icon(name, font).map(Some)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Room that icons take up in front of their words.
+        let indents: Vec<f32> = icons
+            .iter()
+            .map(|icon| match icon {
+                Some(icon) if layout.inline_icons => icon.width + ICON_GAP * font.size,
+                _ => 0.0,
+            })
+            .collect();
+        let widths: Vec<f32> = sprites
+            .iter()
+            .zip(&indents)
+            .map(|(sprite, indent)| indent + sprite.width)
+            .collect();
         let (positions, width, rows) = arrange(
             words,
             &widths,
             font.space * layout.word_gap,
-            width * layout.max_width,
+            (width * layout.max_width).min(layout.max_ems * font.size),
             layout.centered,
         );
         let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * layout.row_gap;
         let words = sprites
             .into_iter()
-            .zip(positions)
+            .zip(icons)
+            .zip(positions.into_iter().zip(indents))
             .zip(words)
             // Whole pixels keep text crisp while it rests.
-            .map(|((sprite, (x, row)), word)| Placed {
+            .map(|(((sprite, icon), ((x, row), indent)), word)| Placed {
                 sprite,
-                x: x.round(),
+                x: (x + indent).round(),
                 y: (row as f32 * row_height).round(),
+                row,
+                icon,
                 start: word.start,
                 short: is_short(&word.text),
             })

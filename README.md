@@ -20,6 +20,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - **Styles draw from the song position alone** (`overlay/lyrics/`), so seeking or changing the delay can't leave an animation out of step. A new style is one file plus an entry in `Style` and the tray menu.
 - **Two ways to draw words.** `ink.rs` (Direct2D) draws flat text and shapes. `stage.rs` draws words as bendable grids on the graphics card, for styles that turn them in 3D or look through a lens. Direct2D still draws each word once, into the picture that both use.
 - **Verci-like motion.** The big-word styles follow what Verci's styles look like from the outside; the code and drawings are our own. `stack.rs` holds the shared timing: a word appears 0.1 s early, lands in about 0.12 s, and the one before it dims at once.
+- **Icons beside words.** `icons.rs` lists which English words get one and finds other forms of them ("stars", "dancing"). The icons are [Phosphor](https://phosphoricons.com) (MIT, `src-tauri/fonts/`), built into the program. Typing an icon's name in that font draws it.
 - **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
 - **WebView2 on demand.** Settings and the Now Playing card load when opened and unload when closed.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
@@ -48,7 +49,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - [x] 4a: LRCLIB lyrics, sync nudge, Kinetic, Typewriter and Minimal Glass styles
 - [x] 4b: Constellation and Floating Wall styles
 - [x] 4c: word drawing on the graphics card, Ship (replaces Kinetic) and Fisheye styles
-- [ ] 4d: word icons, Visual, Fisheye Visual, Butter, Slot Machine and Silk styles
+- [x] 4d: word icons, Visual, Fisheye Visual, Butter, Slot Machine and Silk styles
 - [ ] 4e: Wall and Constellation redone, Branches, Web, Codestyle (replaces Typewriter) and Codestyle Visual
 - [ ] 4f: Native Design, Record and Magnetic Rose styles
 - [ ] 5a: settings, monitor picker, idle optimizations

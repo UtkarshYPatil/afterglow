@@ -1,9 +1,10 @@
 //! Three words behind a lens: the newest in a box below, swelling as it passes the middle.
+//! With or without icons.
 
 use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD, core::Result};
 
 use super::{
-    Font, Frame, Ink, Layout, Look, Placed, WHITE, scatter, smooth,
+    Font, Frame, Ink, Layout, Look, Placed, scatter, smooth,
     stack::{self, standing},
 };
 
@@ -19,6 +20,9 @@ const TILT: f32 = 0.045;
 const MAX_WIDTH: f32 = 0.6;
 
 const BOX_PADDING: f32 = 0.1;
+const ICON_SIZE: f32 = 1.05;
+/// How many icons come after their word rather than before it.
+const ICONS_AFTER: f32 = 0.35;
 
 /// How fast whole words get smaller away from the middle, and how much the lens bends them.
 const SHRINK: f32 = 0.21;
@@ -30,13 +34,17 @@ const SIDE: f32 = 0.16;
 
 pub struct Fisheye {
     font: Font,
+    icons: Option<Font>,
 }
 
 impl Fisheye {
-    pub fn new(ink: &Ink, scale: f32) -> Result<Self> {
+    pub fn new(ink: &Ink, scale: f32, icons: bool) -> Result<Self> {
         let families = ["Segoe UI Variable Display", "Segoe UI"];
         Ok(Self {
             font: ink.font(&families, DWRITE_FONT_WEIGHT_SEMI_BOLD, FONT_SIZE * scale)?,
+            icons: icons
+                .then(|| ink.icon_font(ICON_SIZE * FONT_SIZE * scale))
+                .transpose()?,
         })
     }
 }
@@ -44,6 +52,10 @@ impl Fisheye {
 impl Look for Fisheye {
     fn font(&self) -> &Font {
         &self.font
+    }
+
+    fn icons(&self) -> Option<&Font> {
+        self.icons.as_ref()
     }
 
     fn layout(&self) -> Layout {
@@ -83,21 +95,15 @@ impl Fisheye {
                 [frame.size[0] / 2.0 + x * em, frame.size[1] / 2.0 + y * em]
             };
             let alpha = word.alpha * level;
-            if !word.current {
+            let after = scatter(line, 4 * word.word + 2) < ICONS_AFTER;
+            let placed = &words[word.word];
+            stack::draw_icon(stage, placed, em, 1.0, after, alpha, place);
+            if word.current {
+                stack::draw_boxed(stage, placed, em, BOX_PADDING, alpha, place);
+            } else {
                 stage.shadow(sprite, stack::SHADOW * alpha, place);
                 stage.text(sprite, stack::tint(frame.accents[0]), alpha, place);
-                continue;
             }
-            let half = [
-                sprite.width / 2.0 + BOX_PADDING * em,
-                stack::BOX_HEIGHT * em / 2.0,
-            ];
-            let lower = stack::BOX_LOWER * em;
-            stage.fill(half, 0.4 * em, [0.0; 3], 0.4 * alpha, |[x, y]| {
-                place([x, y + 1.6 * lower])
-            });
-            stage.fill(half, 0.0, WHITE, alpha, |[x, y]| place([x, y + lower]));
-            stage.text(sprite, [0.0; 3], alpha, place);
         }
     }
 }

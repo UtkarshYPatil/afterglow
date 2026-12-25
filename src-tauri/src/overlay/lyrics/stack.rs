@@ -1,7 +1,7 @@
 //! Words stacked on top of each other: when each one lands, and how the others make room.
 //! Shared by all styles that show a few big words at a time.
 
-use super::{Rgb, WHITE, mix};
+use super::{Placed, Rgb, Stage, WHITE, block::ICON_GAP, mix};
 
 /// A word starts to appear this long before it is sung, so that it is there in time.
 pub const LEAD: f32 = 0.1;
@@ -10,12 +10,12 @@ pub const FADE: f32 = 0.15;
 /// How small a word is as it appears, and how fast it lands.
 const NEW_SCALE: f32 = 0.55;
 const NEW_FADE: f32 = 0.08;
-const LAND: Spring = Spring {
+pub const LAND: Spring = Spring {
     pace: 34.0,
     damping: 0.72,
 };
 /// How the stack moves to make room.
-const SLIDE: Spring = Spring {
+pub const SLIDE: Spring = Spring {
     pace: 27.0,
     damping: 0.85,
 };
@@ -103,15 +103,54 @@ pub fn dark(accent: Rgb) -> Rgb {
     accent.map(|v| 0.09 * v)
 }
 
+/// Draws a word in a box with a shadow. `place` turns pixels around the word's middle into pixels
+/// on the screen.
+pub fn draw_boxed(
+    stage: &Stage,
+    word: &Placed,
+    em: f32,
+    padding: f32,
+    alpha: f32,
+    place: impl Fn([f32; 2]) -> [f32; 2],
+) {
+    let half = [
+        word.sprite.width / 2.0 + padding * em,
+        BOX_HEIGHT * em / 2.0,
+    ];
+    let lower = |by: f32| move |[x, y]: [f32; 2]| [x, y + by * BOX_LOWER * em];
+    let (shadow, face) = (lower(1.6), lower(1.0));
+    stage.fill(half, 0.4 * em, [0.0; 3], 0.4 * alpha, |p| place(shadow(p)));
+    stage.fill(half, 0.0, WHITE, alpha, |p| place(face(p)));
+    stage.text(&word.sprite, [0.0; 3], alpha, place);
+}
+
+/// Draws the word's icon beside it, `scale` times its own size.
+pub fn draw_icon(
+    stage: &Stage,
+    word: &Placed,
+    em: f32,
+    scale: f32,
+    after: bool,
+    alpha: f32,
+    place: impl Fn([f32; 2]) -> [f32; 2],
+) {
+    let Some(icon) = &word.icon else { return };
+    let away = (word.sprite.width + icon.width * scale) / 2.0 + 2.0 * ICON_GAP * em;
+    let middle = [if after { away } else { -away }, BOX_LOWER * em];
+    let place = |[x, y]: [f32; 2]| place([middle[0] + scale * x, middle[1] + scale * y]);
+    stage.shadow(icon, SHADOW * alpha, place);
+    stage.text(icon, WHITE, alpha, place);
+}
+
 /// Moves from 0 to 1 and settles there, a little past it first.
-struct Spring {
-    pace: f32,
+pub struct Spring {
+    pub pace: f32,
     /// Below 1; lower bounces more.
-    damping: f32,
+    pub damping: f32,
 }
 
 impl Spring {
-    fn at(&self, time: f32) -> f32 {
+    pub fn at(&self, time: f32) -> f32 {
         if time <= 0.0 {
             return 0.0;
         }

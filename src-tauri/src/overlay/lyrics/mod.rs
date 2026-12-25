@@ -4,14 +4,20 @@
 //! can never leave an animation out of step.
 
 mod block;
+mod butter;
 mod constellation;
 mod fisheye;
 mod glass;
+mod icons;
+mod letters;
 #[cfg(test)]
 mod preview;
 mod ship;
+mod silk;
+mod slot;
 mod stack;
 mod typewriter;
+mod visual;
 mod wall;
 
 use std::{
@@ -26,7 +32,7 @@ use super::{
     Tools, approach,
     gpu::Surface,
     ink::{Canvas, Font, Ink, Pose, Rgb, Sheet, Sprite, WHITE},
-    stage::Stage,
+    stage::{self, Stage},
 };
 use crate::{
     lyrics::{Line, Lyrics, Word},
@@ -64,6 +70,16 @@ pub enum Style {
     Ship,
     /// Three words behind a lens.
     Fisheye,
+    /// A stack of words with icons.
+    Visual,
+    /// Fisheye with icons.
+    FisheyeVisual,
+    /// Short phrases that rise letter by letter.
+    Butter,
+    /// Letters drop into one row and push the old ones out.
+    SlotMachine,
+    /// Words come into focus where they stand.
+    Silk,
     /// Lyrics typed out as code.
     Typewriter,
     /// One quiet line on a translucent panel.
@@ -137,8 +153,10 @@ fn presence(visits: &[Visit]) -> f32 {
 
 /// How a style wants its lines arranged. Lengths are relative.
 struct Layout {
-    /// Share of the area's width that a line may fill before it wraps.
+    /// Share of the area's width that a line may fill before it wraps, and the same relative to
+    /// the font size.
     max_width: f32,
+    max_ems: f32,
     centered: bool,
     word_gap: f32,
     row_gap: f32,
@@ -152,12 +170,15 @@ struct Layout {
     crossfade: f32,
     /// Joins the syllables of each word.
     whole_words: bool,
+    /// Makes room for icons in front of their words.
+    inline_icons: bool,
 }
 
 impl Default for Layout {
     fn default() -> Self {
         Self {
             max_width: 0.8,
+            max_ems: f32::INFINITY,
             centered: true,
             word_gap: 1.0,
             row_gap: 1.02,
@@ -167,6 +188,7 @@ impl Default for Layout {
             linger: 1.2,
             crossfade: CROSSFADE,
             whole_words: false,
+            inline_icons: false,
         }
     }
 }
@@ -186,6 +208,10 @@ impl Layout {
 
 trait Look {
     fn font(&self) -> &Font;
+    /// The font for icons, in styles that show them.
+    fn icons(&self) -> Option<&Font> {
+        None
+    }
     fn layout(&self) -> Layout;
     /// Uses the whole screen, not just the strip near the bottom.
     fn fills_screen(&self) -> bool {
@@ -277,7 +303,12 @@ impl LyricsLayer {
             let stack_scale = self.scale.min(height / STACK_HEIGHT);
             let look: Box<dyn Look> = match style {
                 Style::Ship => Box::new(ship::Ship::new(ink, stack_scale)?),
-                Style::Fisheye => Box::new(fisheye::Fisheye::new(ink, stack_scale)?),
+                Style::Fisheye => Box::new(fisheye::Fisheye::new(ink, stack_scale, false)?),
+                Style::FisheyeVisual => Box::new(fisheye::Fisheye::new(ink, stack_scale, true)?),
+                Style::Visual => Box::new(visual::Visual::new(ink, stack_scale)?),
+                Style::Butter => Box::new(butter::Butter::new(ink, stack_scale)?),
+                Style::SlotMachine => Box::new(slot::SlotMachine::new(ink, stack_scale)?),
+                Style::Silk => Box::new(silk::Silk::new(ink, stack_scale)?),
                 Style::Typewriter => Box::new(typewriter::Typewriter::new(ink, self.scale)?),
                 Style::Glass => Box::new(glass::Glass::new(ink, self.scale)?),
                 Style::Constellation => {
@@ -364,7 +395,7 @@ impl LyricsLayer {
         for i in needed {
             if let Entry::Vacant(slot) = self.blocks.entry(i) {
                 let words = &song.lyrics.lines[i].words;
-                slot.insert(Block::new(ink, look.font(), &layout, words, width)?);
+                slot.insert(Block::new(ink, look.as_ref(), words, width)?);
             }
         }
         Ok(())

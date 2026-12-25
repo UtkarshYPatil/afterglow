@@ -12,7 +12,7 @@ const SCREEN: [u32; 2] = [1920, 1200];
 const COLUMNS: u32 = 6;
 const FRAMES: u32 = 30;
 /// How much of the screen's width and height to show of styles that stay in its middle.
-const MIDDLE: f32 = 0.6;
+const MIDDLE: f32 = 0.7;
 const CELL: [u32; 2] = [330, 206];
 const BLUE: [f32; 3] = [28.0, 80.0, 125.0];
 const COLORS: [Color; 2] = [[0.05, 0.25, 0.75], [0.8, 0.1, 0.3]];
@@ -36,7 +36,7 @@ const LINES: [&[(&str, f32)]; 5] = [
         ("whisper", 0.45),
         ("low", 0.5),
     ],
-    &[("Stay", 0.5), ("with", 0.3), ("me", 0.8)],
+    &[("Dance", 0.5), ("under", 0.3), ("rain", 0.8)],
     // Written without spaces, and from right to left.
     &[
         ("星", 0.2),
@@ -76,7 +76,7 @@ fn song() -> Arc<Lyrics> {
     })
 }
 
-/// PREVIEW="1.3 2.0" looks closer at part of the song.
+/// PREVIEW="1.3 2.0" looks closer at part of the song, and STYLES="silk butter" draws only those.
 #[test]
 #[ignore = "writes pictures to target/previews"]
 fn draws_every_style() {
@@ -89,14 +89,25 @@ fn draws_every_style() {
     fs::create_dir_all(&folder).unwrap();
     let tools = Tools::new().unwrap();
     let lyrics = song();
+    let wanted = env::var("STYLES").unwrap_or_default();
     for style in [
         Style::Ship,
         Style::Fisheye,
+        Style::Visual,
+        Style::FisheyeVisual,
+        Style::Butter,
+        Style::SlotMachine,
+        Style::Silk,
         Style::Typewriter,
         Style::Glass,
         Style::Constellation,
         Style::Wall,
     ] {
+        let name = serde_json::to_string(&style).unwrap();
+        let name = name.trim_matches('"');
+        if !wanted.is_empty() && !wanted.split(' ').any(|w| w == name) {
+            continue;
+        }
         let surface = Surface::new(&tools.gpu, [0, 0], SCREEN).unwrap();
         let mut layer = LyricsLayer::new(&tools, surface, 1.25).unwrap();
         let show = |layer: &mut LyricsLayer, time: f32, step: f32| {
@@ -124,10 +135,33 @@ fn draws_every_style() {
             let (x, y) = (i % COLUMNS * CELL[0], i / COLUMNS * CELL[1]);
             imageops::replace(&mut sheet, &picture, x.into(), y.into());
         }
-        let name = serde_json::to_string(&style).unwrap();
-        let name = folder.join(format!("{}.png", name.trim_matches('"')));
-        sheet.save(name).unwrap();
+        sheet.save(folder.join(format!("{name}.png"))).unwrap();
     }
+}
+
+#[test]
+#[ignore = "writes a picture to target/previews"]
+fn draws_every_icon() {
+    let tools = Tools::new().unwrap();
+    let surface = Surface::new(&tools.gpu, [0, 0], SCREEN).unwrap();
+    let canvas = tools.ink.canvas(&tools.gpu, surface).unwrap();
+    let font = tools.ink.icon_font(80.0).unwrap();
+    let icons: Vec<_> = icons::all()
+        .map(|name| (name, tools.ink.icon(name, &font).unwrap()))
+        .collect();
+    tools.ink.paint(&canvas, [0.0; 2], || ()).unwrap();
+    for (i, (name, icon)) in icons.iter().enumerate() {
+        // Names that are not in the font would come out as a row of boxes.
+        assert!((icon.width - font.size).abs() < 1.0, "{name}");
+        let middle = [(i % 20) as f32 * 96.0 + 48.0, (i / 20) as f32 * 96.0 + 48.0];
+        let place = |[x, y]: [f32; 2]| [middle[0] + x, middle[1] + y];
+        tools.stage.text(icon, WHITE, 1.0, place);
+    }
+    tools.stage.paint(&tools.gpu, &canvas).unwrap();
+    let picture = screenshot(&tools.gpu, &canvas.surface, SCREEN, 1.0, BLUE);
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+    fs::create_dir_all(&folder).unwrap();
+    picture.save(folder.join("icons.png")).unwrap();
 }
 
 /// The middle of what the surface shows, made smaller, on a background of this color.

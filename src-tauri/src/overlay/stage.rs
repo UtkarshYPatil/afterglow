@@ -19,6 +19,8 @@ const SHADER: &str = include_str!("stage.hlsl");
 const COLUMNS: usize = 16;
 const ROWS: usize = 6;
 const CORNERS: usize = (COLUMNS + 1) * (ROWS + 1);
+/// How far blur spreads ink, relative to its strength. The samples in the shader end there.
+const BLUR_REACH: f32 = 1.5;
 const INDICES: usize = COLUMNS * ROWS * 6;
 
 /// Must match `Corner` in stage.hlsl.
@@ -28,7 +30,32 @@ struct Corner {
     position: [f32; 2],
     at: [f32; 2],
     color: [f32; 4],
+    part: [f32; 2],
     shape: [f32; 3],
+}
+
+/// How a word looks at some point.
+#[derive(Clone, Copy)]
+pub struct Tone {
+    pub rgb: Rgb,
+    pub alpha: f32,
+    /// In pixels of the word's bitmap.
+    pub blur: f32,
+}
+
+impl Tone {
+    pub fn new(rgb: Rgb, alpha: f32) -> Self {
+        Self {
+            rgb,
+            alpha,
+            blur: 0.0,
+        }
+    }
+
+    fn premultiplied(&self) -> [f32; 4] {
+        let ([r, g, b], alpha) = (self.rgb, self.alpha.clamp(0.0, 1.0));
+        [r * alpha, g * alpha, b * alpha, alpha]
+    }
 }
 
 /// Shapes are collected first, and drawn in that order by `paint`.
@@ -68,6 +95,7 @@ impl Stage {
             input(s!("POSITION"), DXGI_FORMAT_R32G32_FLOAT),
             input(s!("AT"), DXGI_FORMAT_R32G32_FLOAT),
             input(s!("COLOR"), DXGI_FORMAT_R32G32B32A32_FLOAT),
+            input(s!("PART"), DXGI_FORMAT_R32G32_FLOAT),
             input(s!("SHAPE"), DXGI_FORMAT_R32G32B32_FLOAT),
         ];
         // Colors are premultiplied, as Windows expects them.
@@ -87,6 +115,7 @@ impl Stage {
         };
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            MaxLOD: f32::MAX,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -120,25 +149,62 @@ impl Stage {
         alpha: f32,
         place: impl Fn([f32; 2]) -> [f32; 2],
     ) {
-        self.picture(sprite, &sprite.text_view, rgb, alpha, place);
+        self.text_part(sprite, [0.0, 1.0], |_| Tone::new(rgb, alpha), place);
     }
 
     pub fn shadow(&self, sprite: &Sprite, alpha: f32, place: impl Fn([f32; 2]) -> [f32; 2]) {
-        self.picture(sprite, &sprite.shadow_view, [0.0; 3], alpha, place);
+        self.shadow_part(sprite, [0.0, 1.0], |_| alpha, place);
+    }
+
+    /// Draws the part of a word between two shares of its width. `tone` says how the word looks
+    /// at each share.
+    pub fn text_part(
+        &self,
+        sprite: &Sprite,
+        part: [f32; 2],
+        tone: impl Fn(f32) -> Tone,
+        place: impl Fn([f32; 2]) -> [f32; 2],
+    ) {
+        self.picture(sprite, &sprite.text_view, part, tone, place);
+    }
+
+    pub fn shadow_part(
+        &self,
+        sprite: &Sprite,
+        part: [f32; 2],
+        alpha: impl Fn(f32) -> f32,
+        place: impl Fn([f32; 2]) -> [f32; 2],
+    ) {
+        let tone = |at: f32| Tone::new([0.0; 3], alpha(at));
+        self.picture(sprite, &sprite.shadow_view, part, tone, place);
     }
 
     fn picture(
         &self,
         sprite: &Sprite,
         view: &ID3D11ShaderResourceView,
-        rgb: Rgb,
-        alpha: f32,
+        [from, to]: [f32; 2],
+        tone: impl Fn(f32) -> Tone,
         place: impl Fn([f32; 2]) -> [f32; 2],
     ) {
         let size = sprite.bitmap_size();
-        self.add(Some(view), rgb, alpha, [0.0; 3], |[across, down]| {
-            let from_middle = [(across - 0.5) * size[0], (down - 0.5) * size[1]];
-            (place(from_middle), [across, down])
+        let [left, right] = sprite.slice(from, to);
+        let part = [left / size[0], right / size[0]];
+        // Blurred parts reach over their neighbors. The ends of the word have room already.
+        let reach = BLUR_REACH * tone(from).blur.max(tone(to).blur);
+        let left = if from > 0.0 { left - reach } else { left };
+        let right = if to < 1.0 { right + reach } else { right };
+        self.add(Some(view), |[across, down]| {
+            let point = [left + (right - left) * across, down * size[1]];
+            let from_middle = [point[0] - size[0] / 2.0, point[1] - size[1] / 2.0];
+            let tone = tone((from_middle[0] / sprite.width.max(1.0) + 0.5).clamp(0.0, 1.0));
+            Corner {
+                position: place(from_middle),
+                at: [point[0] / size[0], down],
+                color: tone.premultiplied(),
+                part,
+                shape: [0.0, tone.blur / size[0], tone.blur / size[1]],
+            }
         });
     }
 
@@ -153,42 +219,36 @@ impl Stage {
     ) {
         // Room for the soft edge, which is never sharper than a pixel or two.
         let outer = half.map(|h| h + softness / 2.0 + 2.0);
-        let shape = [half[0], half[1], softness];
-        self.add(None, rgb, alpha, shape, |[across, down]| {
+        let color = Tone::new(rgb, alpha).premultiplied();
+        self.add(None, |[across, down]| {
             let from_middle = [
                 (2.0 * across - 1.0) * outer[0],
                 (2.0 * down - 1.0) * outer[1],
             ];
-            (place(from_middle), from_middle)
+            Corner {
+                position: place(from_middle),
+                at: from_middle,
+                color,
+                part: [0.0; 2],
+                shape: [half[0], half[1], softness],
+            }
         });
     }
 
-    /// `corner` gives the place and the `at` of each corner, from how far across and down it is.
-    fn add(
-        &self,
-        picture: Option<&ID3D11ShaderResourceView>,
-        [r, g, b]: Rgb,
-        alpha: f32,
-        shape: [f32; 3],
-        corner: impl Fn([f32; 2]) -> ([f32; 2], [f32; 2]),
-    ) {
-        if alpha <= 0.0 {
-            return;
-        }
-        let color = [r * alpha, g * alpha, b * alpha, alpha];
+    /// Adds a shape whose corners depend on how far across and down they are.
+    fn add(&self, picture: Option<&ID3D11ShaderResourceView>, corner: impl Fn([f32; 2]) -> Corner) {
         let mut queue = self.queue.borrow_mut();
-        queue.pictures.push(picture.cloned());
+        let start = queue.corners.len();
         queue.corners.extend((0..CORNERS).map(|i| {
             let across = (i % (COLUMNS + 1)) as f32 / COLUMNS as f32;
             let down = (i / (COLUMNS + 1)) as f32 / ROWS as f32;
-            let (position, at) = corner([across, down]);
-            Corner {
-                position,
-                at,
-                color,
-                shape,
-            }
+            corner([across, down])
         }));
+        if queue.corners[start..].iter().all(|c| c.color[3] <= 0.0) {
+            queue.corners.truncate(start);
+        } else {
+            queue.pictures.push(picture.cloned());
+        }
     }
 
     /// Draws everything collected so far on top of what the canvas shows.
