@@ -10,5 +10,19 @@
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
     }
   },
-  "bundle": { "icon": ["icons/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "publisher": "Afterglow",
+    "shortDescription": "Synced lyrics and a screen-edge glow for any music player",
+    "resources": ["licenses.txt"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "icons/installer.bmp"
+      }
+    }
+  }
 }

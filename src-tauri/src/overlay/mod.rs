@@ -688,7 +688,6 @@ mod tests {
                     position: 0.0,
                     duration: 200.0,
                     rate: 1.0,
-                    can_seek: true,
                     coarse: false,
                 },
                 Instant::now(),

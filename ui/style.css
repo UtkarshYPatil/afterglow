@@ -85,6 +85,11 @@ table + .row {
   border-top: 1px solid var(--line);
 }
 
+.hint {
+  margin: 0 0 16px;
+  color: var(--quiet);
+}
+
 small {
   display: block;
   color: var(--quiet);

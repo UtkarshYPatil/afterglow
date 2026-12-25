@@ -48,7 +48,6 @@ pub struct Clock {
     pub position: f64,
     pub duration: f64,
     pub rate: f64,
-    pub can_seek: bool,
     /// The player reports whole seconds only.
     pub coarse: bool,
 }
@@ -394,7 +393,6 @@ struct Timing {
     taken_at: f64,
     duration: f64,
     rate: f64,
-    can_seek: bool,
 }
 
 impl Timing {
@@ -411,7 +409,6 @@ impl Timing {
             duration: seconds(timeline.EndTime()?) - start,
             // Some players report 0 while playing.
             rate: if rate > 0.0 { rate } else { 1.0 },
-            can_seek: info.Controls()?.IsPlaybackPositionEnabled()?,
         })
     }
 
@@ -433,7 +430,6 @@ impl Timing {
             position,
             duration: self.duration,
             rate: self.rate,
-            can_seek: self.can_seek,
             coarse: self.snapshot.fract() == 0.0,
         }
     }
@@ -540,7 +536,6 @@ mod tests {
             taken_at,
             duration: 200.0,
             rate: 1.0,
-            can_seek: true,
         }
     }
 

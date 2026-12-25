@@ -1,7 +1,13 @@
 //! The settings window, and the commands that its page (in `ui/`) can call. The window is made
 //! when it is opened and gone when it is closed, along with the browser engine behind it.
 
-use std::{sync::Arc, thread};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -15,6 +21,8 @@ use crate::{
 };
 
 const WINDOW: &str = "settings";
+/// Whether the window is being made. Until it is there, Tauri would make another one.
+static OPENING: AtomicBool = AtomicBool::new(false);
 
 /// Everything the page shows.
 #[derive(Serialize)]
@@ -37,6 +45,9 @@ pub fn open(handle: &AppHandle) {
         }
         return;
     }
+    if OPENING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let handle = handle.clone();
     // Windows would wait forever for a window made while it handles a menu click.
     thread::spawn(move || {
@@ -45,6 +56,7 @@ pub fn open(handle: &AppHandle) {
             .inner_size(560.0, 780.0)
             .min_inner_size(400.0, 420.0)
             .build();
+        OPENING.store(false, Ordering::Release);
         if let Err(e) = window {
             eprintln!("could not open the settings: {e}");
         }

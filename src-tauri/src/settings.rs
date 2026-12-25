@@ -110,13 +110,19 @@ fn song_key(track: &Track) -> String {
 pub struct Store {
     file: PathBuf,
     settings: Mutex<Settings>,
+    /// Whether there were no settings yet, so this is the first start.
+    pub is_new: bool,
 }
 
 impl Store {
     pub fn open(file: PathBuf) -> Self {
+        let mut is_new = false;
         let settings = match load(&file) {
             Ok(settings) => settings,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                is_new = true;
+                Settings::default()
+            }
             Err(e) => {
                 // Keep the unreadable file: it may hold timing fixes worth rescuing.
                 eprintln!("could not read the settings, starting fresh: {e}");
@@ -124,10 +130,16 @@ impl Store {
                 Settings::default()
             }
         };
-        Self {
+        let store = Self {
             file,
             settings: Mutex::new(settings),
+            is_new,
+        };
+        if is_new {
+            // The file is what tells the next start that it is not the first.
+            store.update(|_| {});
         }
+        store
     }
 
     pub fn get(&self) -> Settings {
@@ -228,7 +240,10 @@ mod tests {
     #[test]
     fn remembers_choices_and_accepts_older_files() {
         let file = temp_file("remember");
-        let saved = Store::open(file.clone()).update(|s| {
+        let store = Store::open(file.clone());
+        assert!(store.is_new);
+        assert!(!Store::open(file.clone()).is_new, "only the first time");
+        let saved = store.update(|s| {
             s.style = Style::Glass;
             s.delay = 3;
         });

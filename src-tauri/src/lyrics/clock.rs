@@ -90,7 +90,6 @@ mod tests {
             position,
             duration: 300.0,
             rate: 1.0,
-            can_seek: false,
             coarse,
         }
     }

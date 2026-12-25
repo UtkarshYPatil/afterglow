@@ -1,8 +1,16 @@
-# Afterglow (working title)
+# Afterglow
 
 A quiet Windows tray app that lights the screen edges and shows synced lyrics for whatever music player is running.
 
-## Run
+## Install
+
+Run `Afterglow_1.0.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
+
+The installer isn't signed, so Windows may warn about an unknown publisher: **More info**, then **Run anyway**. Where Windows 11's Smart App Control is on, it blocks unsigned installers altogether.
+
+The settings window needs Microsoft's WebView2, which Windows 11 has. If it is missing, the installer downloads it.
+
+## Develop
 
 Needs Rust (stable, MSVC) and the Visual Studio C++ build tools.
 
@@ -11,6 +19,15 @@ cargo run --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the real lyrics server, and draws every style into target/previews
 ```
+
+To build the installer into `src-tauri/target/release/bundle/nsis/` (needs Node.js; downloads Tauri's build tool and NSIS the first time):
+
+```powershell
+cd src-tauri
+npx @tauri-apps/cli@2 build
+```
+
+After changing dependencies, run `python src-tauri/licenses.py`. It collects the notices that their licenses ask us to pass on, and the installer adds them as `licenses.txt`.
 
 ## Design
 
@@ -24,7 +41,9 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - **Pictures that grow.** `scene.rs` has what Constellation, Branches and Web share: which lines belong to one picture, and words that shrink to a memory once they are sung. Their thin lines are drawn with Direct2D, below the words.
 - **Icons beside words.** `icons.rs` lists which English words get one and finds other forms of them ("stars", "dancing"). The icons are [Phosphor](https://phosphoricons.com) (MIT, `src-tauri/fonts/`), built into the program. Typing an icon's name in that font draws it.
 - **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
-- **WebView2 on demand.** Settings (and later the Now Playing card) load when opened and are gone when closed. The page is plain HTML, CSS and JavaScript in `ui/`, with no build step. It changes one setting at a time by its name in the settings file (`panel.rs`), and the overlay gets all of them as one `Config`.
+- **One copy at a time.** Starting Afterglow again opens the settings of the copy that is running (a named event, `event.rs`). The first start opens them too, because Windows hides new tray icons.
+- **No playback controls.** Afterglow shows music, it doesn't control it. The player and the media keys already do.
+- **WebView2 on demand.** Settings load when opened and are gone when closed. The page is plain HTML, CSS and JavaScript in `ui/`, with no build step. It changes one setting at a time by its name in the settings file (`panel.rs`), and the overlay gets all of them as one `Config`.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
 - **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::draw` waits for exactly the surfaces it is about to draw.
 - **Pacing.** Laptops with variable refresh composite unevenly (6 to 16 ms measured on a 165 Hz one). Lyrics draw on every tick and animate by time, so positions stay right. A longer frame queue only added frames that were never shown.
@@ -33,7 +52,6 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 ## Player quirks (seen live)
 
 - **Apple Music, position:** reports whole seconds only, about once a second. Word-synced lyrics need the app's own clock, nudged toward these reports.
-- **Apple Music, seeking:** not offered through Windows' media controls. The ±15s buttons need another way, such as UI Automation on its progress slider.
 - **Apple Music, metadata:** sends "Artist — Album" as the artist, and shows messages like "Connecting…" as a song title with no artist.
 
 - **YouTube Music as an installed app:** works, and reports itself as `music.youtube.com-…!App`. It sends no album name.
@@ -55,4 +73,4 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - [x] 4e: Wall and Constellation redone, Branches, Web, Codestyle (replaces Typewriter) and Codestyle Visual
 - [x] 4f: Native Design, Record and Magnetic Rose styles
 - [x] 5a: settings window, monitor picker, idle optimizations
-- [ ] 5b: Now Playing card and cover styles
+- [x] 5b: installer, one copy at a time, first start (instead of the Now Playing card)

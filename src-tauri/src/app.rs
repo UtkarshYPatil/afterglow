@@ -51,6 +51,10 @@ impl App {
         self.settings.get()
     }
 
+    pub fn is_first_start(&self) -> bool {
+        self.settings.is_new
+    }
+
     /// Changes the settings, and shows the result at once.
     pub fn change(&self, change: impl FnOnce(&mut Settings, Option<&Track>)) {
         // Held until the end, or a new song in between could end up with the old one's timing.
