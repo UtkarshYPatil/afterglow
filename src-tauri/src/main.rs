@@ -66,7 +66,8 @@ fn main() {
             panel::page,
             panel::fonts,
             panel::set,
-            panel::shift
+            panel::shift,
+            panel::show_black_screen
         ])
         .build(context)
         .expect("failed to start Afterglow")

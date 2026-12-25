@@ -11,7 +11,7 @@ use tauri::{
 use crate::{
     app::App,
     media::Track,
-    overlay::{Mode, Style},
+    overlay::{Mode, Style, black},
     panel,
     settings::Settings,
 };
@@ -50,6 +50,7 @@ pub const STYLES: [(Style, &str); 17] = [
 enum Action {
     Exit,
     OpenSettings,
+    ShowBlackScreen,
     ToggleLyrics,
     SetStyle(Style),
     /// In tenths of a second.
@@ -62,7 +63,7 @@ enum Action {
 impl Action {
     fn apply(self, settings: &mut Settings, track: Option<&Track>) {
         match self {
-            Self::Exit | Self::OpenSettings => {}
+            Self::Exit | Self::OpenSettings | Self::ShowBlackScreen => {}
             Self::ToggleLyrics => settings.show_lyrics = !settings.show_lyrics,
             Self::SetStyle(style) => settings.style = style,
             Self::Shift(tenths) => settings.set_delay(track, |delay| delay + tenths),
@@ -79,6 +80,7 @@ impl Action {
             Self::SetStyle(style) => settings.style == style,
             Self::ToggleAllSongs => settings.adjust_all_songs,
             Self::SetGlow(mode) => settings.glow == mode,
+            Self::ShowBlackScreen => black::is_on(),
             Self::Exit | Self::OpenSettings | Self::Shift(_) | Self::ResetTiming => false,
         }
     }
@@ -127,16 +129,18 @@ impl Tray {
         for (mode, name) in MODES {
             glow.append(&entries.check(Action::SetGlow(mode), name)?)?;
         }
+        let black_screen = entries.check(Action::ShowBlackScreen, "Black screen with clock")?;
         let settings = entries.button(Action::OpenSettings, "Settings…")?;
         let exit = entries.button(Action::Exit, "Exit")?;
         let (first, last) = (line()?, line()?);
-        let items: [&dyn IsMenuItem<Wry>; 9] = [
+        let items: [&dyn IsMenuItem<Wry>; 10] = [
             &now_playing,
             &first,
             &show_lyrics,
             &styles,
             &timing_menu,
             &glow,
+            &black_screen,
             &last,
             &settings,
             &exit,
@@ -175,6 +179,7 @@ impl Tray {
             match action {
                 Some(Action::Exit) => handle.exit(0),
                 Some(Action::OpenSettings) => panel::open(handle),
+                Some(Action::ShowBlackScreen) => for_events.show_black_screen(&app),
                 Some(action) => {
                     app.change(|settings, track| action.apply(settings, track));
                     for_events.refresh(&app);
@@ -183,6 +188,11 @@ impl Tray {
             }
         });
         Ok(tray)
+    }
+
+    pub fn show_black_screen(&self, app: &Arc<App>) {
+        let (tray, app) = (self.clone(), app.clone());
+        black::show(move || tray.refresh(&app));
     }
 
     /// Brings the menu and the settings window up to date with the song and the settings.

@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::{
     app::App,
-    overlay::{self, Display, Mode, Style},
+    overlay::{self, Display, Mode, Style, black},
     settings::Settings,
     tray::{MODES, STYLES, Tray, label},
 };
@@ -32,6 +32,7 @@ pub struct Page {
     song: Option<String>,
     /// In tenths of a second.
     song_delay: i32,
+    black_screen: bool,
     displays: Vec<Display>,
     styles: Vec<(Style, &'static str)>,
     modes: Vec<(Mode, &'static str)>,
@@ -69,6 +70,7 @@ pub fn page(app: State<'_, Arc<App>>) -> Page {
     Page {
         song: track.as_ref().map(label),
         song_delay: settings.song_delay(track.as_ref()),
+        black_screen: black::is_on(),
         displays: overlay::displays(&app.config()),
         styles: STYLES.to_vec(),
         modes: MODES.to_vec(),
@@ -111,4 +113,9 @@ pub fn shift(tenths: i32, every_song: bool, app: State<'_, Arc<App>>, tray: Stat
         }
     });
     tray.refresh(&app);
+}
+
+#[tauri::command]
+pub fn show_black_screen(app: State<'_, Arc<App>>, tray: State<'_, Tray>) {
+    tray.show_black_screen(&app);
 }

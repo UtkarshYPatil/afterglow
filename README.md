@@ -4,7 +4,7 @@ A quiet Windows tray app that lights the screen edges and shows synced lyrics fo
 
 ## Install
 
-Run `Afterglow_1.0.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
+Run `Afterglow_1.1.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
 
 The installer isn't signed, so Windows may warn about an unknown publisher: **More info**, then **Run anyway**. Where Windows 11's Smart App Control is on, it blocks unsigned installers altogether.
 
@@ -41,6 +41,7 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 - **Pictures that grow.** `scene.rs` has what Constellation, Branches and Web share: which lines belong to one picture, and words that shrink to a memory once they are sung. Their thin lines are drawn with Direct2D, below the words.
 - **Icons beside words.** `icons.rs` lists which English words get one and finds other forms of them ("stars", "dancing"). The icons are [Phosphor](https://phosphoricons.com) (MIT, `src-tauri/fonts/`), built into the program. Typing an icon's name in that font draws it.
 - **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
+- **Black screen.** One black window over all monitors with the time and date, below the glow and the lyrics (`black.rs`). It works without music, too. It draws once a minute with GDI and moves a bit each time, so it doesn't burn in. A click, a key or switching to another app ends it; volume and media keys don't. It isn't remembered: nobody wants to start their PC into a black screen.
 - **One copy at a time.** Starting Afterglow again opens the settings of the copy that is running (a named event, `event.rs`). The first start opens them too, because Windows hides new tray icons.
 - **No playback controls.** Afterglow shows music, it doesn't control it. The player and the media keys already do.
 - **WebView2 on demand.** Settings load when opened and are gone when closed. The page is plain HTML, CSS and JavaScript in `ui/`, with no build step. It changes one setting at a time by its name in the settings file (`panel.rs`), and the overlay gets all of them as one `Config`.
@@ -74,3 +75,4 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 - [x] 4f: Native Design, Record and Magnetic Rose styles
 - [x] 5a: settings window, monitor picker, idle optimizations
 - [x] 5b: installer, one copy at a time, first start (instead of the Now Playing card)
+- [x] 6: black screen with date and time

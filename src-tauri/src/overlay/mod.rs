@@ -1,5 +1,6 @@
 //! The overlay: decides when the glow shows and animates it on its own thread.
 
+pub mod black;
 mod dots;
 mod glow;
 mod gpu;

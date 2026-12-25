@@ -100,7 +100,7 @@ function showRange(input) {
   input.nextElementSibling.textContent = `${input.value} %`;
 }
 
-function show({ settings, song, song_delay, displays, styles, modes }) {
+function show({ settings, song, song_delay, black_screen, displays, styles, modes }) {
   byId("song").textContent = song
     ? `Now playing: ${song}`
     : "No music is playing. Start a song to see your changes on the screen.";
@@ -115,6 +115,7 @@ function show({ settings, song, song_delay, displays, styles, modes }) {
     if (input.type === "range") showRange(input);
   }
   for (const select of all("[data-colors]")) showColors(select, settings[select.dataset.colors]);
+  byId("black").checked = black_screen;
   showDelay("song-delay", song_delay);
   showDelay("delay", settings.delay);
   for (const button of all("#song-delay button")) button.disabled = !song;
@@ -151,6 +152,9 @@ for (const [id, everySong] of [
     button.addEventListener("click", () => change("shift", { tenths, everySong }));
   }
 }
+
+// It covers this window too, so here it can only be switched on.
+byId("black").addEventListener("change", () => change("show_black_screen"));
 
 const refresh = async () => show(await invoke("page"));
 
