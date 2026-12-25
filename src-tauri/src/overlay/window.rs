@@ -18,12 +18,15 @@ use windows::{
         },
         System::{
             LibraryLoader::GetModuleHandleW,
+            Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
             RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
+            SystemServices::GUID_CONSOLE_DISPLAY_STATE,
         },
         UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Shell::{
-                QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+                QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
                 SHQueryUserNotificationState,
             },
             WindowsAndMessaging::*,
@@ -36,16 +39,23 @@ const CLASS_NAME: PCWSTR = w!("AfterglowOverlay");
 const DEFAULT_DPI: f32 = 96.0;
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
 static DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
+static FRONT_CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the Windows session is locked.
-pub fn is_locked() -> bool {
-    LOCKED.load(Ordering::Relaxed)
+/// Whether the PC is locked or its display is asleep.
+pub fn nobody_can_see() -> bool {
+    LOCKED.load(Ordering::Relaxed) || DISPLAY_OFF.load(Ordering::Relaxed)
 }
 
 /// Whether Windows reported a display change since the last call. It may turn out to be no change.
 pub fn take_displays_changed() -> bool {
     DISPLAYS_CHANGED.swap(false, Ordering::Relaxed)
+}
+
+/// Whether another window came to the front since the last call. It may now cover the glow.
+pub fn take_front_changed() -> bool {
+    FRONT_CHANGED.swap(false, Ordering::Relaxed)
 }
 
 #[derive(PartialEq)]
@@ -99,20 +109,39 @@ fn describe(handle: HMONITOR) -> Option<Monitor> {
     })
 }
 
-/// The monitor covered by a full-screen game, video or slideshow, if any.
-pub fn full_screen_monitor() -> Option<HMONITOR> {
-    let state = unsafe { SHQueryUserNotificationState() }.ok()?;
-    if ![
-        QUNS_BUSY,
-        QUNS_RUNNING_D3D_FULL_SCREEN,
-        QUNS_PRESENTATION_MODE,
-    ]
-    .contains(&state)
-    {
-        return None;
+/// Where the glow must stay out of the way.
+pub enum Blocked {
+    Nowhere,
+    /// A full-screen game, video or slideshow is on this monitor.
+    Monitor(HMONITOR),
+    /// A screen saver is running, or the PC was already locked when the app started.
+    Everywhere,
+}
+
+impl Blocked {
+    pub fn includes(&self, monitor: HMONITOR) -> bool {
+        match self {
+            Self::Nowhere => false,
+            Self::Monitor(blocked) => *blocked == monitor,
+            Self::Everywhere => true,
+        }
     }
-    let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL) };
-    (!monitor.is_invalid()).then_some(monitor)
+}
+
+pub fn blocked() -> Blocked {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(QUNS_NOT_PRESENT) => Blocked::Everywhere,
+        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => {
+            let monitor =
+                unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL) };
+            if monitor.is_invalid() {
+                Blocked::Nowhere
+            } else {
+                Blocked::Monitor(monitor)
+            }
+        }
+        _ => Blocked::Nowhere,
+    }
 }
 
 /// Covers one monitor, passes every click through, and never takes focus.
@@ -123,11 +152,30 @@ impl Window {
         Self::create(w!("Afterglow overlay"), bounds)
     }
 
-    /// A window that is never shown. It hears about locking and display changes while the
+    /// A window that is never shown. It hears about locking, sleep and display changes while the
     /// visible ones are being rebuilt, or when there is no monitor to put one on.
+    /// Create it once: it also starts watching for other windows coming to the front.
     pub fn listener() -> Result<Self> {
         let window = Self::create(w!("Afterglow listener"), RECT::default())?;
-        unsafe { WTSRegisterSessionNotification(window.0, NOTIFY_FOR_THIS_SESSION)? };
+        unsafe {
+            WTSRegisterSessionNotification(window.0, NOTIFY_FOR_THIS_SESSION)?;
+            RegisterPowerSettingNotification(
+                HANDLE(window.0.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )?;
+            // Lasts as long as this thread. If it fails, the regular check still catches up.
+            let event = EVENT_SYSTEM_FOREGROUND;
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(on_front_change),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+        }
         Ok(window)
     }
 
@@ -201,6 +249,18 @@ pub fn pump_messages() {
     }
 }
 
+unsafe extern "system" fn on_front_change(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FRONT_CHANGED.store(true, Ordering::Relaxed);
+}
+
 unsafe extern "system" fn on_message(
     hwnd: HWND,
     message: u32,
@@ -213,8 +273,36 @@ unsafe extern "system" fn on_message(
             WTS_SESSION_UNLOCK => LOCKED.store(false, Ordering::Relaxed),
             _ => {}
         },
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            // SAFETY: Windows passes this structure, or nothing, with a power setting message.
+            if let Some(setting) = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref() } {
+                // The display state is the only setting we ask for: 0 off, 1 on, 2 dimmed.
+                DISPLAY_OFF.store(setting.Data[0] == 0, Ordering::Relaxed);
+            }
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => DISPLAYS_CHANGED.store(true, Ordering::Relaxed),
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sleeping_display_counts_as_nobody_watching() {
+        let window = Window::new(RECT::default()).unwrap();
+        let mut setting = POWERBROADCAST_SETTING::default();
+        let mut display = |state: u8| {
+            setting.Data[0] = state;
+            let (wparam, lparam) = (
+                WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                LPARAM(&raw const setting as isize),
+            );
+            unsafe { SendMessageW(window.0, WM_POWERBROADCAST, Some(wparam), Some(lparam)) };
+            nobody_can_see()
+        };
+        assert_eq!([display(0), display(1), display(2)], [true, false, false]);
+    }
 }

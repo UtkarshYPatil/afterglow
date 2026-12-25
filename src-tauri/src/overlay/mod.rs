@@ -5,7 +5,6 @@ mod window;
 
 use std::{
     f32::consts::TAU,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -13,16 +12,19 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::HANDLE,
-        System::Threading::{CreateEventW, INFINITE, SetEvent},
+        System::Threading::INFINITE,
         UI::WindowsAndMessaging::{MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT},
     },
     core::Result,
 };
 
-use crate::palette::{self, Color};
+use crate::{
+    audio::Listener,
+    event::Event,
+    palette::{self, Color},
+};
 use glow::{Glow, Gpu, Look};
-use window::{Monitor, Window};
+use window::{Blocked, Monitor, Window};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How often to look for full-screen apps and come back above the taskbar.
@@ -36,8 +38,14 @@ const FADE_TIME: f32 = 0.25;
 const COLOR_TIME: f32 = 0.6;
 const INVISIBLE: f32 = 0.004;
 
+/// A beat rises almost at once and dies away softly, in seconds.
+const BEAT_RISE_TIME: f32 = 0.015;
+const BEAT_FALL_TIME: f32 = 0.22;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
+    /// Pulses with the beat of the music.
+    Sync,
     /// Colors flow smoothly around the screen.
     Flow,
     /// The same, very slowly.
@@ -45,12 +53,52 @@ pub enum Mode {
     Off,
 }
 
-impl Mode {
+#[derive(Clone, Copy)]
+struct Motion {
     /// Radians per second around the screen edge.
-    fn speed(self) -> f32 {
+    speed: f32,
+    /// Share of the glow's maximum reach.
+    extent: f32,
+    brightness: f32,
+}
+
+/// What a full-strength beat adds to the resting motion.
+const BEAT: Motion = Motion {
+    speed: 1.0,
+    extent: 0.5,
+    brightness: 0.25,
+};
+
+impl Mode {
+    /// How the glow moves between beats.
+    fn at_rest(self) -> Motion {
         match self {
-            Self::Flow => 0.45,
-            Self::Idle | Self::Off => 0.06,
+            // Leaves room to grow on each beat.
+            Self::Sync => Motion {
+                speed: 0.3,
+                extent: 0.5,
+                brightness: 0.75,
+            },
+            Self::Flow => Motion {
+                speed: 0.45,
+                extent: 0.73,
+                brightness: 1.0,
+            },
+            Self::Idle | Self::Off => Motion {
+                speed: 0.06,
+                extent: 0.73,
+                brightness: 1.0,
+            },
+        }
+    }
+}
+
+impl Motion {
+    fn approach(self, target: Self, step: f32) -> Self {
+        Self {
+            speed: approach(self.speed, target.speed, step, COLOR_TIME),
+            extent: approach(self.extent, target.extent, step, COLOR_TIME),
+            brightness: approach(self.brightness, target.brightness, step, COLOR_TIME),
         }
     }
 }
@@ -69,20 +117,18 @@ pub struct Overlay(Arc<Shared>);
 struct Shared {
     wanted: Mutex<Wanted>,
     /// Wakes the overlay thread, which sleeps while there is nothing to draw.
-    changed: OwnedHandle,
+    changed: Event,
 }
 
 impl Overlay {
     pub fn start() -> Result<Self> {
-        let event = unsafe { CreateEventW(None, false, false, None)? };
         let shared = Arc::new(Shared {
             wanted: Mutex::new(Wanted {
                 playing: false,
                 colors: palette::with_bridge(palette::DEFAULT),
-                mode: Mode::Flow,
+                mode: Mode::Sync,
             }),
-            // SAFETY: we just created this handle and nothing else owns it.
-            changed: unsafe { OwnedHandle::from_raw_handle(event.0) },
+            changed: Event::new()?,
         });
         let for_thread = shared.clone();
         thread::spawn(move || {
@@ -117,8 +163,7 @@ impl Overlay {
 
     fn update(&self, change: impl FnOnce(&mut Wanted)) {
         change(&mut self.0.wanted.lock().unwrap_or_else(PoisonError::into_inner));
-        // Fails only for an invalid handle, and we own this one.
-        let _ = unsafe { SetEvent(HANDLE(self.0.changed.as_raw_handle())) };
+        self.0.changed.set();
     }
 }
 
@@ -186,12 +231,12 @@ fn run(shared: &Shared) -> Result<()> {
         .into_iter()
         .map(|monitor| Screen::new(&gpu, monitor))
         .collect::<Result<Vec<_>>>()?;
-    let mut look = Look {
-        colors: shared.wanted().colors,
-        phase: 0.0,
-    };
-    let mut speed = shared.wanted().mode.speed();
-    let mut full_screen = None;
+    let mut colors = shared.wanted().colors;
+    let mut motion = shared.wanted().mode.at_rest();
+    let mut phase = 0.0;
+    let mut beat = 0.0;
+    let mut listener: Option<Listener> = None;
+    let mut blocked = Blocked::Nowhere;
     let mut last_frame = Instant::now();
     let mut next_check = last_frame;
 
@@ -206,33 +251,46 @@ fn run(shared: &Shared) -> Result<()> {
             return Ok(());
         }
         let wanted = shared.wanted();
-        let active = wanted.playing && wanted.mode != Mode::Off && !window::is_locked();
+        let active = wanted.playing && wanted.mode != Mode::Off && !window::nobody_can_see();
 
         let now = Instant::now();
         let step = (now - last_frame).as_secs_f32().min(MAX_STEP);
         last_frame = now;
-        if active && now >= next_check {
+        if active && (window::take_front_changed() || now >= next_check) {
             next_check = now + CHECK_INTERVAL;
-            full_screen = window::full_screen_monitor();
+            blocked = window::blocked();
             screens
                 .iter()
                 .filter(|s| s.level > 0.0)
                 .for_each(|s| s.window.raise());
         }
 
-        if screens.iter().all(|s| s.level == 0.0) {
-            look.colors = wanted.colors;
+        let showing = screens.iter().any(|s| s.level > 0.0);
+        if !showing {
+            colors = wanted.colors;
         }
-        look.colors = std::array::from_fn(|i| {
-            std::array::from_fn(|c| {
-                approach(look.colors[i][c], wanted.colors[i][c], step, COLOR_TIME)
-            })
+        // Listen only while there is a glow to move.
+        let listen = active && showing && wanted.mode == Mode::Sync;
+        if listen != listener.is_some() {
+            listener = listen.then(Listener::start).transpose()?;
+        }
+        let heard = listener.as_ref().map_or(0.0, Listener::take_beat);
+        beat = beat_envelope(beat, heard, step);
+
+        colors = std::array::from_fn(|i| {
+            std::array::from_fn(|c| approach(colors[i][c], wanted.colors[i][c], step, COLOR_TIME))
         });
-        speed = approach(speed, wanted.mode.speed(), step, COLOR_TIME);
-        look.phase = (look.phase + speed * step) % TAU;
+        motion = motion.approach(wanted.mode.at_rest(), step);
+        phase = (phase + (motion.speed + BEAT.speed * beat) * step) % TAU;
+        let look = Look {
+            colors,
+            phase,
+            extent: (motion.extent + BEAT.extent * beat).min(1.0),
+            brightness: (motion.brightness + BEAT.brightness * beat).min(1.0),
+        };
 
         for screen in &mut screens {
-            let visible = active && full_screen != Some(screen.monitor.handle);
+            let visible = active && !blocked.includes(screen.monitor.handle);
             screen.draw(&gpu, look, visible, step)?;
         }
 
@@ -252,7 +310,7 @@ fn run(shared: &Shared) -> Result<()> {
 
 /// Sleeps until something changes, Windows sends a message, or time runs out.
 fn wait(shared: &Shared, timeout_ms: u32) {
-    let changed = [HANDLE(shared.changed.as_raw_handle())];
+    let changed = [shared.changed.handle()];
     unsafe {
         MsgWaitForMultipleObjectsEx(Some(&changed), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
     };
@@ -261,6 +319,16 @@ fn wait(shared: &Shared, timeout_ms: u32) {
 /// Moves smoothly toward a target at the same pace on any refresh rate.
 fn approach(current: f32, target: f32, step: f32, time: f32) -> f32 {
     target + (current - target) * (-step / time).exp()
+}
+
+/// Follows beats up quickly and falls back slowly.
+fn beat_envelope(current: f32, heard: f32, step: f32) -> f32 {
+    let fallen = approach(current, 0.0, step, BEAT_FALL_TIME);
+    if heard > fallen {
+        approach(fallen, heard, step, BEAT_RISE_TIME)
+    } else {
+        fallen
+    }
 }
 
 /// Whole refreshes per frame, closest to 60 fps: uneven spacing would look jerky.
@@ -280,6 +348,25 @@ mod tests {
         );
         // 0 and 1 mean "hardware default" in Windows.
         assert_eq!([0, 1].map(vsyncs_per_frame), [1, 1]);
+    }
+
+    #[test]
+    fn a_beat_jumps_up_and_settles_before_the_next_one() {
+        let frame = 1.0 / 55.0;
+        let peak = beat_envelope(beat_envelope(0.0, 1.0, frame), 1.0, frame);
+        assert!(peak > 0.85, "{peak}");
+        // Half a second later, at 120 beats per minute.
+        let settled = (0..27).fold(peak, |beat, _| beat_envelope(beat, 0.0, frame));
+        assert!(settled < 0.12, "{settled}");
+    }
+
+    #[test]
+    fn a_weak_beat_does_not_cut_a_strong_one_short() {
+        let frame = 1.0 / 55.0;
+        assert_eq!(
+            beat_envelope(0.9, 0.2, frame),
+            beat_envelope(0.9, 0.0, frame)
+        );
     }
 
     #[test]

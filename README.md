@@ -16,7 +16,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - **Music only.** Any app in Windows' media controls counts, except known browsers and video apps (`sources.rs`). Windows' own "music or video" label can't be trusted: browsers label everything as music.
 - **Native overlay.** Edge glow and lyrics are drawn in Rust with Direct3D and Direct2D, in one click-through window per monitor. No browser engine runs during normal use.
 - **WebView2 on demand.** Settings and the Now Playing card load when opened and unload when closed.
-- **Idle means idle.** Paused, locked or off: no audio capture, no rendering.
+- **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
+- **Idle means idle.** Paused, locked, display asleep or glow off: no audio capture, no rendering.
 
 ## Player quirks (seen live)
 
@@ -28,7 +29,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 - [x] 1: project, tray icon, media listener, music-only filter
 - [x] 2: click-through overlay, edge glow, album colors
-- [ ] 3: beat detection from system audio
+- [x] 3: beat detection from system audio
 - [ ] 4a: LRCLIB lyrics, sync nudge, Kinetic, Typewriter and Minimal Glass styles
 - [ ] 4b: Constellation and Floating Wall styles
 - [ ] 5a: settings, monitor picker, idle optimizations

@@ -13,7 +13,8 @@ use crate::{
 
 const NOTHING_PLAYING: &str = "No music playing";
 const EXIT_ID: &str = "exit";
-const MODES: [(Mode, &str); 3] = [
+const MODES: [(Mode, &str); 4] = [
+    (Mode::Sync, "Music sync"),
     (Mode::Flow, "Smooth flow"),
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),

@@ -30,11 +30,12 @@ use crate::palette::Color;
 
 const SHADER: &str = include_str!("glow.hlsl");
 /// Sizes in unscaled pixels (at 100% display scaling).
-const REACH: f32 = 110.0;
-const RIM: f32 = 9.0;
+const REACH: f32 = 150.0;
 const CORNER: f32 = 28.0;
 /// Strips on opposite edges must never meet, even on a tiny monitor.
 const MAX_REACH_SHARE: f32 = 1.0 / 3.0;
+/// Width of the bright line at the edge, relative to how far the glow extends.
+const RIM_SHARE: f32 = 0.08;
 /// Longest wait for a frame; runs out only while the monitor is asleep.
 const FRAME_TIMEOUT_MS: u32 = 100;
 
@@ -44,6 +45,9 @@ pub struct Look {
     /// First color, the bridge between them, second color.
     pub colors: [Color; 3],
     pub phase: f32,
+    /// How much of the maximum reach the glow fills, up to 1.
+    pub extent: f32,
+    pub brightness: f32,
 }
 
 /// Must match `Frame` in glow.hlsl.
@@ -238,10 +242,10 @@ impl Glow {
                     color_a: look.colors[0],
                     phase: look.phase,
                     bridge: look.colors[1],
-                    level,
+                    level: level * look.brightness,
                     color_b: look.colors[2],
-                    reach: self.reach,
-                    rim: RIM * self.scale,
+                    reach: self.reach * look.extent,
+                    rim: self.reach * look.extent * RIM_SHARE,
                     corner: (CORNER * self.scale).min(self.reach),
                     unused: [0.0; 2],
                 };
@@ -345,8 +349,8 @@ mod tests {
 
     #[test]
     fn reach_follows_display_scaling_but_never_fills_the_screen() {
-        assert_eq!(reach_for(2560, 1600, 1.0), 110);
-        assert_eq!(reach_for(2560, 1600, 1.5), 165);
+        assert_eq!(reach_for(2560, 1600, 1.0), 150);
+        assert_eq!(reach_for(2560, 1600, 1.5), 225);
         assert_eq!(reach_for(300, 90, 3.0), 30);
     }
 
