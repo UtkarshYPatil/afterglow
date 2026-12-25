@@ -9,14 +9,19 @@ Needs Rust (stable, MSVC) and the Visual Studio C++ build tools.
 ```powershell
 cargo run --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the real lyrics server
 ```
 
 ## Design
 
 - **Music only.** Any app in Windows' media controls counts, except known browsers and video apps (`sources.rs`). Windows' own "music or video" label can't be trusted: browsers label everything as music.
 - **Native overlay.** Edge glow and lyrics are drawn in Rust with Direct3D and Direct2D, in one click-through window per monitor. No browser engine runs during normal use.
+- **Lyrics from [LRCLIB](https://lrclib.net).** Each new song's title, artist, album and length are sent there once; the answer is saved on this PC. Many songs have word timing; for the rest, word times are estimated from line timing.
+- **Styles draw from the song position alone** (`overlay/lyrics/`), so seeking or changing the delay can't leave an animation out of step. A new style is one file plus an entry in `Style` and the tray menu.
+- **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
 - **WebView2 on demand.** Settings and the Now Playing card load when opened and unload when closed.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
+- **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::draw` waits for exactly the surfaces it is about to draw.
 - **Idle means idle.** Paused, locked, display asleep or glow off: no audio capture, no rendering.
 
 ## Player quirks (seen live)
@@ -25,12 +30,19 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - **Apple Music, seeking:** not offered through Windows' media controls. The ±15s buttons need another way, such as UI Automation on its progress slider.
 - **Apple Music, metadata:** sends "Artist — Album" as the artist, and shows messages like "Connecting…" as a song title with no artist.
 
+- **YouTube Music as an installed app:** works, and reports itself as `music.youtube.com-…!App`. It sends no album name.
+
+## Files it keeps
+
+- `%APPDATA%\com.afterglow.desktop\settings.json`: choices and timing fixes
+- `%LOCALAPPDATA%\com.afterglow.desktop\lyrics\`: saved lyrics, safe to delete
+
 ## Stages
 
 - [x] 1: project, tray icon, media listener, music-only filter
 - [x] 2: click-through overlay, edge glow, album colors
 - [x] 3: beat detection from system audio
-- [ ] 4a: LRCLIB lyrics, sync nudge, Kinetic, Typewriter and Minimal Glass styles
+- [x] 4a: LRCLIB lyrics, sync nudge, Kinetic, Typewriter and Minimal Glass styles
 - [ ] 4b: Constellation and Floating Wall styles
 - [ ] 5a: settings, monitor picker, idle optimizations
 - [ ] 5b: Now Playing card and cover styles

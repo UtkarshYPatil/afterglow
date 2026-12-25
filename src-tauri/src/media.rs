@@ -49,6 +49,8 @@ pub struct Clock {
     pub duration: f64,
     pub rate: f64,
     pub can_seek: bool,
+    /// The player reports whole seconds only.
+    pub coarse: bool,
 }
 
 pub enum Event {
@@ -245,6 +247,7 @@ impl Shown {
             self.metadata_stale = true;
         }
         let mut new_song = false;
+        let track_before = self.track.clone();
         if self.metadata_stale {
             match read_metadata(session, &chosen.app) {
                 Ok((track, art)) => new_song = self.set_metadata(track, art, on_event),
@@ -264,7 +267,10 @@ impl Shown {
         }
         match Timing::read(session) {
             Ok(timing)
-                if new_song || self.clock.as_ref().is_none_or(|last| last.timing != timing) =>
+                // Whoever got a changed track, even just a late album name, starts over
+                // and needs the position again.
+                if self.track != track_before
+                    || self.clock.as_ref().is_none_or(|last| last.timing != timing) =>
             {
                 let position = timing.position(self.clock.as_ref(), at);
                 on_event(Event::Clock(timing.clock(position)));
@@ -428,6 +434,7 @@ impl Timing {
             duration: self.duration,
             rate: self.rate,
             can_seek: self.can_seek,
+            coarse: self.snapshot.fract() == 0.0,
         }
     }
 }

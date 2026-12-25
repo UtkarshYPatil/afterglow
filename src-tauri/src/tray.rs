@@ -1,82 +1,224 @@
-//! Tray icon: shows the current track, switches the glow, and quits the app.
+//! Tray icon: shows the current track and holds the quick controls.
+
+use std::sync::Arc;
 
 use tauri::{
     AppHandle, Wry,
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{TrayIcon, TrayIconBuilder},
 };
 
 use crate::{
+    app::App,
     media::Track,
-    overlay::{Mode, Overlay},
+    overlay::{Mode, Style},
+    settings::Settings,
 };
 
 const NOTHING_PLAYING: &str = "No music playing";
-const EXIT_ID: &str = "exit";
+const MAX_LABEL_CHARS: usize = 60;
+
 const MODES: [(Mode, &str); 4] = [
     (Mode::Sync, "Music sync"),
     (Mode::Flow, "Smooth flow"),
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const MAX_LABEL_CHARS: usize = 60;
+const STYLES: [(Style, &str); 3] = [
+    (Style::Kinetic, "Kinetic"),
+    (Style::Typewriter, "Typewriter"),
+    (Style::Glass, "Minimal glass"),
+];
 
+/// What a menu entry does.
+#[derive(Clone, Copy)]
+enum Action {
+    Exit,
+    ToggleLyrics,
+    SetStyle(Style),
+    /// In tenths of a second.
+    Shift(i32),
+    ResetTiming,
+    ToggleAllSongs,
+    SetGlow(Mode),
+}
+
+impl Action {
+    fn apply(self, settings: &mut Settings, track: Option<&Track>) {
+        match self {
+            Self::Exit => {}
+            Self::ToggleLyrics => settings.show_lyrics = !settings.show_lyrics,
+            Self::SetStyle(style) => settings.style = style,
+            Self::Shift(tenths) => settings.set_delay(track, |delay| delay + tenths),
+            Self::ResetTiming => settings.set_delay(track, |_| 0),
+            Self::ToggleAllSongs => settings.adjust_all_songs = !settings.adjust_all_songs,
+            Self::SetGlow(mode) => settings.glow = mode,
+        }
+    }
+
+    /// Whether the entry has a check mark now.
+    fn is_checked(self, settings: &Settings) -> bool {
+        match self {
+            Self::ToggleLyrics => settings.show_lyrics,
+            Self::SetStyle(style) => settings.style == style,
+            Self::ToggleAllSongs => settings.adjust_all_songs,
+            Self::SetGlow(mode) => settings.glow == mode,
+            Self::Exit | Self::Shift(_) | Self::ResetTiming => false,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Tray {
     icon: TrayIcon,
     now_playing: MenuItem<Wry>,
+    timing: MenuItem<Wry>,
+    /// Menu entries with a check mark.
+    checks: Vec<(Action, CheckMenuItem<Wry>)>,
 }
 
 impl Tray {
-    pub fn new(app: &AppHandle, overlay: Overlay) -> tauri::Result<Self> {
-        let now_playing = MenuItem::new(app, NOTHING_PLAYING, false, None::<&str>)?;
-        let exit = MenuItem::with_id(app, EXIT_ID, "Exit", true, None::<&str>)?;
-        let separator = PredefinedMenuItem::separator(app)?;
-        let modes = MODES
-            .iter()
-            .map(|&(mode, name)| {
-                let checked = mode == overlay.mode();
-                Ok((
-                    mode,
-                    CheckMenuItem::with_id(app, name, name, true, checked, None::<&str>)?,
-                ))
-            })
-            .collect::<tauri::Result<Vec<_>>>()?;
-        let glow = Submenu::new(app, "Edge glow", true)?;
-        for (_, item) in &modes {
-            glow.append(item)?;
+    pub fn new(handle: &AppHandle, app: Arc<App>) -> tauri::Result<Self> {
+        let mut entries = Entries {
+            handle,
+            buttons: Vec::new(),
+            checks: Vec::new(),
+        };
+        let label = |text: &str| MenuItem::new(handle, text, false, None::<&str>);
+        let line = || PredefinedMenuItem::separator(handle);
+        let (now_playing, timing) = (label(NOTHING_PLAYING)?, label("")?);
+
+        let show_lyrics = entries.check(Action::ToggleLyrics, "Show lyrics")?;
+        let styles = Submenu::new(handle, "Lyrics style", true)?;
+        for (style, name) in STYLES {
+            styles.append(&entries.check(Action::SetStyle(style), name)?)?;
         }
-        let icon = app
+        let timing_menu = Submenu::with_items(
+            handle,
+            "Lyrics timing",
+            true,
+            &[
+                &timing,
+                &line()?,
+                &entries.button(Action::Shift(1), "Show later (+0.1 s)")?,
+                &entries.button(Action::Shift(-1), "Show earlier (−0.1 s)")?,
+                &entries.button(Action::ResetTiming, "Reset")?,
+                &line()?,
+                &entries.check(Action::ToggleAllSongs, "Adjust all songs")?,
+            ],
+        )?;
+        let glow = Submenu::new(handle, "Edge glow", true)?;
+        for (mode, name) in MODES {
+            glow.append(&entries.check(Action::SetGlow(mode), name)?)?;
+        }
+        let exit = entries.button(Action::Exit, "Exit")?;
+        let (first, last) = (line()?, line()?);
+        let items: [&dyn IsMenuItem<Wry>; 8] = [
+            &now_playing,
+            &first,
+            &show_lyrics,
+            &styles,
+            &timing_menu,
+            &glow,
+            &last,
+            &exit,
+        ];
+
+        let Entries {
+            buttons, checks, ..
+        } = entries;
+        let icon = handle
             .default_window_icon()
             .expect("icon.ico is embedded at build time");
         let icon = TrayIconBuilder::new()
             .icon(icon.clone())
             .tooltip(NOTHING_PLAYING)
-            .menu(&Menu::with_items(
-                app,
-                &[&now_playing, &separator, &glow, &exit],
-            )?)
-            .on_menu_event(move |app, event| {
-                if event.id() == EXIT_ID {
-                    app.exit(0);
+            .menu(&Menu::with_items(handle, &items)?)
+            .build(handle)?;
+        let tray = Self {
+            icon: icon.clone(),
+            now_playing,
+            timing,
+            checks,
+        };
+        tray.refresh(&app);
+
+        let for_events = tray.clone();
+        icon.on_menu_event(move |handle, event| {
+            let checks = for_events
+                .checks
+                .iter()
+                .map(|(action, item)| (action, item.id()));
+            let action = buttons
+                .iter()
+                .map(|(action, item)| (action, item.id()))
+                .chain(checks)
+                .find_map(|(action, id)| (id == event.id()).then_some(*action));
+            match action {
+                Some(Action::Exit) => handle.exit(0),
+                Some(action) => {
+                    app.change(|settings, track| action.apply(settings, track));
+                    for_events.refresh(&app);
                 }
-                let Some((mode, _)) = modes.iter().find(|(_, item)| item.id() == event.id()) else {
-                    return;
-                };
-                overlay.set_mode(*mode);
-                for (other, item) in &modes {
-                    if let Err(e) = item.set_checked(other == mode) {
-                        eprintln!("could not update the glow menu: {e}");
-                    }
-                }
-            })
-            .build(app)?;
-        Ok(Self { icon, now_playing })
+                None => {}
+            }
+        });
+        Ok(tray)
     }
 
-    pub fn show(&self, track: Option<&Track>) -> tauri::Result<()> {
-        let label = track.map_or(NOTHING_PLAYING.into(), label);
-        self.icon.set_tooltip(Some(&label))?;
-        self.now_playing.set_text(menu_text(&label))
+    /// Brings the menu up to date with the song and the settings.
+    pub fn refresh(&self, app: &App) {
+        let (track, settings) = (app.track(), app.settings());
+        let title = track.as_ref().map_or(NOTHING_PLAYING.into(), label);
+        let result = self
+            .icon
+            .set_tooltip(Some(&title))
+            .and_then(|()| self.now_playing.set_text(menu_text(&title)))
+            .and_then(|()| {
+                self.timing
+                    .set_text(describe_timing(&settings, track.as_ref()))
+            })
+            .and_then(|()| {
+                self.checks
+                    .iter()
+                    .try_for_each(|(action, item)| item.set_checked(action.is_checked(&settings)))
+            });
+        if let Err(e) = result {
+            eprintln!("could not update the tray menu: {e}");
+        }
+    }
+}
+
+/// Collects menu entries along with what they do.
+struct Entries<'a> {
+    handle: &'a AppHandle,
+    buttons: Vec<(Action, MenuItem<Wry>)>,
+    checks: Vec<(Action, CheckMenuItem<Wry>)>,
+}
+
+impl Entries<'_> {
+    fn button(&mut self, action: Action, name: &str) -> tauri::Result<MenuItem<Wry>> {
+        let item = MenuItem::new(self.handle, name, true, None::<&str>)?;
+        self.buttons.push((action, item.clone()));
+        Ok(item)
+    }
+
+    fn check(&mut self, action: Action, name: &str) -> tauri::Result<CheckMenuItem<Wry>> {
+        let item = CheckMenuItem::new(self.handle, name, true, false, None::<&str>)?;
+        self.checks.push((action, item.clone()));
+        Ok(item)
+    }
+}
+
+fn describe_timing(settings: &Settings, track: Option<&Track>) -> String {
+    let (what, tenths) = match settings.adjust_all_songs {
+        true => ("All songs", settings.delay),
+        false => ("This song", settings.song_delay(track)),
+    };
+    match tenths {
+        0 => format!("{what}: on time"),
+        1.. => format!("{what}: {:.1} s later", f64::from(tenths) / 10.0),
+        _ => format!("{what}: {:.1} s earlier", f64::from(-tenths) / 10.0),
     }
 }
 
@@ -124,5 +266,34 @@ mod tests {
     #[test]
     fn keeps_ampersands_visible_in_the_menu() {
         assert_eq!(menu_text("Simon & Garfunkel"), "Simon && Garfunkel");
+    }
+
+    #[test]
+    fn menu_actions_change_settings_and_check_marks() {
+        let song = track("Song", "Artist");
+        let mut settings = Settings::default();
+        for action in [
+            Action::Shift(1),
+            Action::Shift(1),
+            Action::SetStyle(Style::Glass),
+            Action::SetGlow(Mode::Off),
+        ] {
+            action.apply(&mut settings, Some(&song));
+        }
+        assert_eq!(
+            describe_timing(&settings, Some(&song)),
+            "This song: 0.2 s later"
+        );
+        assert!(Action::SetStyle(Style::Glass).is_checked(&settings));
+        assert!(!Action::SetGlow(Mode::Sync).is_checked(&settings));
+        Action::ToggleAllSongs.apply(&mut settings, Some(&song));
+        assert_eq!(
+            describe_timing(&settings, Some(&song)),
+            "All songs: on time"
+        );
+        Action::Shift(-3).apply(&mut settings, Some(&song));
+        assert_eq!(describe_timing(&settings, None), "All songs: 0.3 s earlier");
+        Action::ResetTiming.apply(&mut settings, None);
+        assert_eq!(settings.delay, 0);
     }
 }

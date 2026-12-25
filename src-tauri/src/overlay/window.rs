@@ -67,6 +67,13 @@ pub struct Monitor {
     pub refresh_hz: u32,
 }
 
+impl Monitor {
+    /// Windows places the main monitor at the origin.
+    pub fn is_primary(&self) -> bool {
+        (self.bounds.left, self.bounds.top) == (0, 0)
+    }
+}
+
 pub fn monitors() -> Vec<Monitor> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback runs only during this call, while `handles` is alive.

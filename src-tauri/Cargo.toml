@@ -8,7 +8,12 @@ tauri-build = "2"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
+serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
+windows-future = "0.3"
+windows-numerics = "0.3"
 # Same version Tauri uses, so only one copy is compiled.
 windows = { version = "0.62", features = [
   "Foundation",
@@ -16,10 +21,15 @@ windows = { version = "0.62", features = [
   "Media",
   "Media_Control",
   "Storage_Streams",
+  "Web_Http",
+  "Web_Http_Headers",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Direct3D_Fxc",
   "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",

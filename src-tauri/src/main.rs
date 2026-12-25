@@ -1,58 +1,38 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
 mod audio;
 mod event;
+mod lyrics;
 mod media;
 mod overlay;
 mod palette;
+mod settings;
 mod sources;
 mod tray;
 
-use media::Event;
-use overlay::Overlay;
-use tray::Tray;
+use std::sync::Arc;
+
+use tauri::Manager;
 
 fn main() {
     tauri::Builder::default()
-        .setup(|app| {
-            let overlay = Overlay::start()?;
-            let tray = Tray::new(app.handle(), overlay.clone())?;
-            media::spawn(move |event| handle(event, &overlay, &tray));
+        .setup(|tauri| {
+            let paths = tauri.path();
+            let app = Arc::new(app::App::start(
+                &paths.app_config_dir()?,
+                &paths.app_cache_dir()?,
+            )?);
+            let tray = tray::Tray::new(tauri.handle(), app.clone())?;
+            media::spawn(move |event| {
+                let new_track = matches!(event, media::Event::Track(_));
+                app.handle(event);
+                if new_track {
+                    tray.refresh(&app);
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("failed to start Afterglow");
-}
-
-fn handle(event: Event, overlay: &Overlay, tray: &Tray) {
-    match event {
-        Event::Track(track) => {
-            match &track {
-                Some(t) => println!(
-                    "[track] {} | {} | {} | {}",
-                    t.title, t.artist, t.album, t.app
-                ),
-                None => {
-                    println!("[track] none");
-                    overlay.set_playing(false);
-                }
-            }
-            if let Err(e) = tray.show(track.as_ref()) {
-                eprintln!("could not update the tray icon: {e}");
-            }
-        }
-        Event::Art(art) => {
-            let colors = match art.map(|bytes| palette::from_cover(&bytes)) {
-                Some(Ok(colors)) => colors,
-                Some(Err(e)) => {
-                    eprintln!("could not read the album cover: {e}");
-                    palette::DEFAULT
-                }
-                None => palette::DEFAULT,
-            };
-            println!("[glow]  {colors:.2?}");
-            overlay.set_colors(colors);
-        }
-        Event::Clock(clock) => overlay.set_playing(clock.playing),
-    }
 }

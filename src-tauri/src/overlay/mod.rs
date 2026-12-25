@@ -1,15 +1,20 @@
 //! The overlay: decides when the glow shows and animates it on its own thread.
 
 mod glow;
+mod gpu;
+mod ink;
+mod lyrics;
 mod window;
 
 use std::{
+    collections::VecDeque,
     f32::consts::TAU,
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         System::Threading::INFINITE,
@@ -21,17 +26,27 @@ use windows::{
 use crate::{
     audio::Listener,
     event::Event,
+    lyrics::{Lyrics, SongClock},
+    media,
     palette::{self, Color},
 };
-use glow::{Glow, Gpu, Look};
+use glow::{Glow, Look, Shader};
+use gpu::{Gpu, Layers};
+use ink::Ink;
+pub use lyrics::Style;
+use lyrics::{LyricsLayer, Song};
 use window::{Blocked, Monitor, Window};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How often to look for full-screen apps and come back above the taskbar.
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// Windows announces a new front window before it has finished moving up, so look twice.
+const FRONT_RECHECK: Duration = Duration::from_millis(60);
 /// Longest animation step, so waking from sleep doesn't jump.
 const MAX_STEP: f32 = 0.1;
-const TARGET_FPS: u32 = 60;
+const GLOW_FPS: u32 = 60;
+/// Moving text needs more frames to look smooth than a soft glow does.
+const LYRICS_FPS: u32 = 80;
 
 /// Seconds to cover about two thirds of a fade.
 const FADE_TIME: f32 = 0.25;
@@ -42,7 +57,8 @@ const INVISIBLE: f32 = 0.004;
 const BEAT_RISE_TIME: f32 = 0.015;
 const BEAT_FALL_TIME: f32 = 0.22;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Pulses with the beat of the music.
     Sync,
@@ -103,11 +119,24 @@ impl Motion {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Wanted {
     playing: bool,
     colors: [Color; 3],
     mode: Mode,
+    /// None hides the lyrics.
+    style: Option<Style>,
+    lyrics: Option<Arc<Lyrics>>,
+    clock: Option<SongClock>,
+    delays: Delays,
+}
+
+/// How much later to show things than the player says, in seconds.
+#[derive(Clone, Copy, Default)]
+pub struct Delays {
+    pub lyrics: f32,
+    /// Beats can only be held back, so a negative delay counts as none.
+    pub beats: f32,
 }
 
 /// Controls the overlay from any thread.
@@ -121,12 +150,16 @@ struct Shared {
 }
 
 impl Overlay {
-    pub fn start() -> Result<Self> {
+    pub fn start(mode: Mode, style: Option<Style>, delays: Delays) -> Result<Self> {
         let shared = Arc::new(Shared {
             wanted: Mutex::new(Wanted {
                 playing: false,
                 colors: palette::with_bridge(palette::DEFAULT),
-                mode: Mode::Sync,
+                mode,
+                style,
+                lyrics: None,
+                clock: None,
+                delays,
             }),
             changed: Event::new()?,
         });
@@ -145,16 +178,40 @@ impl Overlay {
         Ok(Self(shared))
     }
 
-    pub fn set_playing(&self, playing: bool) {
-        self.update(|w| w.playing = playing);
+    /// Forgets the old song, before anything about the new one is known.
+    pub fn new_song(&self) {
+        self.update(|w| (w.lyrics, w.clock) = (None, None));
+    }
+
+    pub fn stop(&self) {
+        self.update(|w| w.playing = false);
+    }
+
+    pub fn set_clock(&self, report: &media::Clock) {
+        let now = Instant::now();
+        self.update(|w| {
+            w.playing = report.playing;
+            w.clock = Some(match w.clock {
+                Some(clock) => clock.update(report, now),
+                None => SongClock::new(report, now),
+            });
+        });
+    }
+
+    pub fn set_lyrics(&self, lyrics: Option<Arc<Lyrics>>) {
+        self.update(|w| w.lyrics = lyrics);
+    }
+
+    pub fn set_style(&self, style: Option<Style>) {
+        self.update(|w| w.style = style);
+    }
+
+    pub fn set_delays(&self, delays: Delays) {
+        self.update(|w| w.delays = delays);
     }
 
     pub fn set_colors(&self, colors: [Color; 2]) {
         self.update(|w| w.colors = palette::with_bridge(colors));
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.0.wanted().mode
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -169,54 +226,121 @@ impl Overlay {
 
 impl Shared {
     fn wanted(&self) -> Wanted {
-        *self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
-/// One monitor's window and its glow.
+/// The tools for drawing, shared by all monitors.
+struct Tools {
+    gpu: Gpu,
+    shader: Shader,
+    ink: Ink,
+}
+
+/// One monitor's window and what is in it.
 struct Screen {
-    // Dropped before the window it is attached to.
+    // Fields drop in order: the contents go before the window they are attached to.
     glow: Glow,
+    lyrics: Option<LyricsLayer>,
+    _layers: Layers,
     window: Window,
     monitor: Monitor,
-    level: f32,
+    glow_level: f32,
+    shown: bool,
+}
+
+/// What to draw in one frame.
+struct Frame {
+    look: Look,
+    glow: bool,
+    lyrics: Option<(Style, Song)>,
+    /// Seconds since the last frame.
+    step: f32,
 }
 
 impl Screen {
-    fn new(gpu: &Gpu, monitor: Monitor) -> Result<Self> {
+    fn new(tools: &Tools, monitor: Monitor) -> Result<Self> {
         let window = Window::new(monitor.bounds)?;
-        let width = (monitor.bounds.right - monitor.bounds.left) as u32;
-        let height = (monitor.bounds.bottom - monitor.bounds.top) as u32;
-        let glow = Glow::new(gpu, window.0, width, height, monitor.scale)?;
+        let size = [
+            (monitor.bounds.right - monitor.bounds.left) as u32,
+            (monitor.bounds.bottom - monitor.bounds.top) as u32,
+        ];
+        let layers = Layers::new(&tools.gpu, window.0)?;
+        let glow = Glow::new(&tools.gpu, &layers, size, monitor.scale)?;
+        // Only the main monitor shows lyrics, until there is a setting to choose.
+        let lyrics = monitor
+            .is_primary()
+            .then(|| LyricsLayer::new(&tools.gpu, &tools.ink, &layers, size, monitor.scale))
+            .transpose()?;
+        layers.apply(&tools.gpu)?;
         Ok(Self {
             glow,
+            lyrics,
+            _layers: layers,
             window,
             monitor,
-            level: 0.0,
+            glow_level: 0.0,
+            shown: false,
         })
     }
 
-    fn draw(&mut self, gpu: &Gpu, look: Look, visible: bool, step: f32) -> Result<()> {
-        let was_hidden = self.level == 0.0;
-        if was_hidden && !visible {
+    /// Sleeps until Windows can take a frame, then draws it. Does nothing, without waiting,
+    /// while there is nothing to show.
+    fn draw(&mut self, tools: &Tools, frame: &Frame, visible: bool) -> Result<()> {
+        let target = f32::from(u8::from(visible && frame.glow));
+        self.glow_level = approach(self.glow_level, target, frame.step, FADE_TIME);
+        if target == 0.0 && self.glow_level < INVISIBLE {
+            self.glow_level = 0.0;
+        }
+        let song = frame.lyrics.clone().filter(|_| visible);
+        let mut lyrics = None;
+        if let Some(layer) = &mut self.lyrics
+            && layer.update(&tools.ink, song, frame.step)?
+        {
+            lyrics = Some(layer);
+        }
+        let glow = (self.glow_level > 0.0).then_some(&self.glow);
+        if glow.is_none() && lyrics.is_none() {
+            if self.shown {
+                self.shown = false;
+                self.window.hide();
+            }
             return Ok(());
         }
-        self.level = approach(self.level, f32::from(u8::from(visible)), step, FADE_TIME);
-        if !visible && self.level < INVISIBLE {
-            self.level = 0.0;
-            self.window.hide();
-            return Ok(());
-        }
-        if was_hidden {
+        if !self.shown {
             // Before drawing: Windows takes no frames from a hidden window.
+            self.shown = true;
             self.window.raise();
         }
-        self.glow.draw(
-            gpu,
-            look,
-            self.level,
-            vsyncs_per_frame(self.monitor.refresh_hz),
-        )
+        // Wait only for what gets drawn now: a signal that is used up without drawing never returns.
+        let glow_surfaces = glow.iter().flat_map(|g| g.surfaces());
+        let lyrics_surface = lyrics.iter().map(|l| l.surface());
+        if !tools.gpu.wait_for(glow_surfaces.chain(lyrics_surface))? {
+            return Ok(());
+        }
+        let fps = if lyrics.is_some() {
+            LYRICS_FPS
+        } else {
+            GLOW_FPS
+        };
+        let vsyncs = vsyncs_per_frame(self.monitor.refresh_hz, fps);
+        if let Some(glow) = glow {
+            glow.draw(
+                &tools.gpu,
+                &tools.shader,
+                frame.look,
+                self.glow_level,
+                vsyncs,
+            )?;
+        }
+        if let Some(layer) = lyrics {
+            let [first, _, second] = frame.look.colors;
+            layer.draw(&tools.ink, [first, second], vsyncs)?;
+        }
+        Ok(())
     }
 }
 
@@ -227,15 +351,21 @@ fn run(shared: &Shared) -> Result<()> {
         return Ok(());
     }
     let gpu = Gpu::new()?;
+    let tools = Tools {
+        shader: Shader::new(&gpu)?,
+        ink: Ink::new(&gpu)?,
+        gpu,
+    };
     let mut screens = monitors
         .into_iter()
-        .map(|monitor| Screen::new(&gpu, monitor))
+        .map(|monitor| Screen::new(&tools, monitor))
         .collect::<Result<Vec<_>>>()?;
     let mut colors = shared.wanted().colors;
     let mut motion = shared.wanted().mode.at_rest();
     let mut phase = 0.0;
     let mut beat = 0.0;
     let mut listener: Option<Listener> = None;
+    let mut delayed_beats = VecDeque::new();
     let mut blocked = Blocked::Nowhere;
     let mut last_frame = Instant::now();
     let mut next_check = last_frame;
@@ -251,30 +381,41 @@ fn run(shared: &Shared) -> Result<()> {
             return Ok(());
         }
         let wanted = shared.wanted();
-        let active = wanted.playing && wanted.mode != Mode::Off && !window::nobody_can_see();
-
         let now = Instant::now();
         let step = (now - last_frame).as_secs_f32().min(MAX_STEP);
         last_frame = now;
-        if active && (window::take_front_changed() || now >= next_check) {
-            next_check = now + CHECK_INTERVAL;
+
+        let watched = wanted.playing && !window::nobody_can_see();
+        let glow = watched && wanted.mode != Mode::Off;
+        let lyrics = wanted.song(now).filter(|_| watched);
+        let active = glow || lyrics.is_some();
+        let front_changed = window::take_front_changed();
+        if active && (front_changed || now >= next_check) {
+            next_check = now
+                + if front_changed {
+                    FRONT_RECHECK
+                } else {
+                    CHECK_INTERVAL
+                };
             blocked = window::blocked();
             screens
                 .iter()
-                .filter(|s| s.level > 0.0)
+                .filter(|s| s.shown)
                 .for_each(|s| s.window.raise());
         }
 
-        let showing = screens.iter().any(|s| s.level > 0.0);
-        if !showing {
+        let glowing = screens.iter().any(|s| s.glow_level > 0.0);
+        if !screens.iter().any(|s| s.shown) {
             colors = wanted.colors;
         }
         // Listen only while there is a glow to move.
-        let listen = active && showing && wanted.mode == Mode::Sync;
+        let listen = glow && glowing && wanted.mode == Mode::Sync;
         if listen != listener.is_some() {
             listener = listen.then(Listener::start).transpose()?;
+            delayed_beats.clear();
         }
         let heard = listener.as_ref().map_or(0.0, Listener::take_beat);
+        let heard = hold_back(&mut delayed_beats, heard, now, wanted.delays.beats);
         beat = beat_envelope(beat, heard, step);
 
         colors = std::array::from_fn(|i| {
@@ -289,23 +430,68 @@ fn run(shared: &Shared) -> Result<()> {
             brightness: (motion.brightness + BEAT.brightness * beat).min(1.0),
         };
 
+        let frame = Frame {
+            look,
+            glow,
+            lyrics,
+            step,
+        };
         for screen in &mut screens {
-            let visible = active && !blocked.includes(screen.monitor.handle);
-            screen.draw(&gpu, look, visible, step)?;
+            let visible = !blocked.includes(screen.monitor.handle);
+            screen.draw(&tools, &frame, visible)?;
         }
 
-        // While something is visible, drawing itself waits for the next frame.
-        if screens.iter().all(|s| s.level == 0.0) {
+        // While something is showing, drawing itself waits for the next frame.
+        if !screens.iter().any(|s| s.shown) {
+            let next_line = screens
+                .iter()
+                .filter_map(|s| s.lyrics.as_ref()?.time_to_next_line());
+            let pause = next_line
+                .fold(CHECK_INTERVAL.as_secs_f32(), f32::min)
+                .max(0.0);
             wait(
                 shared,
                 if active {
-                    CHECK_INTERVAL.as_millis() as u32
+                    (pause * 1000.0) as u32
                 } else {
                     INFINITE
                 },
             );
         }
     }
+}
+
+impl Wanted {
+    /// The lyrics to show at this moment. None if they are hidden or unknown.
+    fn song(&self, now: Instant) -> Option<(Style, Song)> {
+        let time = self.clock?.position(now) as f32 - self.delays.lyrics;
+        Some((
+            self.style?,
+            Song {
+                lyrics: self.lyrics.clone()?,
+                time,
+            },
+        ))
+    }
+}
+
+/// Holds each beat back by `delay` seconds, and returns the strongest one now due.
+fn hold_back(waiting: &mut VecDeque<(Instant, f32)>, heard: f32, now: Instant, delay: f32) -> f32 {
+    if delay <= 0.0 {
+        waiting.clear();
+        return heard;
+    }
+    if heard > 0.0 {
+        waiting.push_back((now, heard));
+    }
+    let mut due = 0.0_f32;
+    while let Some((at, strength)) = waiting.front()
+        && now.saturating_duration_since(*at).as_secs_f32() >= delay
+    {
+        due = due.max(*strength);
+        waiting.pop_front();
+    }
+    due
 }
 
 /// Sleeps until something changes, Windows sends a message, or time runs out.
@@ -331,9 +517,9 @@ fn beat_envelope(current: f32, heard: f32, step: f32) -> f32 {
     }
 }
 
-/// Whole refreshes per frame, closest to 60 fps: uneven spacing would look jerky.
-fn vsyncs_per_frame(refresh_hz: u32) -> u32 {
-    ((refresh_hz + TARGET_FPS / 2) / TARGET_FPS).clamp(1, 4)
+/// Whole refreshes per frame, closest to the wanted rate: uneven spacing would look jerky.
+fn vsyncs_per_frame(refresh_hz: u32, fps: u32) -> u32 {
+    ((refresh_hz + fps / 2) / fps).clamp(1, 4)
 }
 
 #[cfg(test)]
@@ -341,13 +527,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spaces_frames_evenly_near_60_fps() {
-        assert_eq!(
-            [60, 75, 120, 144, 165, 240].map(vsyncs_per_frame),
-            [1, 1, 2, 2, 3, 4]
-        );
+    fn spaces_frames_evenly_near_the_wanted_rate() {
+        let vsyncs = |fps: u32| [60, 75, 120, 144, 165, 240].map(|hz| vsyncs_per_frame(hz, fps));
+        assert_eq!(vsyncs(GLOW_FPS), [1, 1, 2, 2, 3, 4]);
+        assert_eq!(vsyncs(LYRICS_FPS), [1, 1, 2, 2, 2, 3]);
         // 0 and 1 mean "hardware default" in Windows.
-        assert_eq!([0, 1].map(vsyncs_per_frame), [1, 1]);
+        assert_eq!([0, 1].map(|hz| vsyncs_per_frame(hz, GLOW_FPS)), [1, 1]);
+    }
+
+    #[test]
+    fn holds_beats_back_for_slow_speakers() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut waiting = VecDeque::new();
+        assert_eq!(
+            hold_back(&mut waiting, 0.8, at(0), 0.0),
+            0.8,
+            "no delay, no waiting"
+        );
+        assert_eq!(hold_back(&mut waiting, 0.8, at(0), 0.2), 0.0);
+        assert_eq!(hold_back(&mut waiting, 0.5, at(100), 0.2), 0.0);
+        assert_eq!(hold_back(&mut waiting, 0.0, at(210), 0.2), 0.8);
+        assert_eq!(hold_back(&mut waiting, 0.0, at(310), 0.2), 0.5);
+        assert!(waiting.is_empty());
     }
 
     #[test]

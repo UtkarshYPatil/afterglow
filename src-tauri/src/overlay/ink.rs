@@ -1,0 +1,346 @@
+//! Text and shapes for lyrics, drawn with Direct2D.
+
+use std::mem::ManuallyDrop;
+
+use windows::{
+    Win32::Graphics::{
+        Direct2D::{Common::*, *},
+        DirectWrite::*,
+        Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGISurface},
+    },
+    core::{BOOL, HSTRING, Interface, Result, w},
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+use super::gpu::{Gpu, Surface, created};
+
+/// As shown on screen, 0 to 1.
+pub type Rgb = [f32; 3];
+pub const WHITE: Rgb = [1.0; 3];
+
+const DPI: f32 = 96.0;
+/// Room around each word for its shadow and overhanging letters, relative to the font size.
+const PADDING: f32 = 0.4;
+const SHADOW_BLUR: f32 = 0.07;
+/// Shadows are painted this many times over, to stay readable on white windows.
+const SHADOW_PASSES: usize = 3;
+/// Larger than any screen; graphics cards accept no more than 16384.
+const MAX_SPRITE_SIZE: u32 = 8192;
+/// Wide enough that single words never wrap.
+const UNLIMITED: f32 = 100_000.0;
+
+pub struct Ink {
+    context: ID2D1DeviceContext,
+    fonts: IDWriteFactory,
+    brush: ID2D1SolidColorBrush,
+    shadow: ID2D1Effect,
+}
+
+pub struct Canvas {
+    pub surface: Surface,
+    target: ID2D1Bitmap1,
+}
+
+pub struct Font {
+    format: IDWriteTextFormat,
+    /// Letter height in pixels.
+    pub size: f32,
+    /// Width of a space.
+    pub space: f32,
+}
+
+/// A word drawn once and reused every frame.
+pub struct Sprite {
+    text: ID2D1Bitmap1,
+    shadow: ID2D1Bitmap1,
+    pub width: f32,
+    pub height: f32,
+    padding: f32,
+}
+
+/// Where to draw a sprite: its top-left corner, and its size around its center.
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+}
+
+impl Ink {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let dxgi: IDXGIDevice = gpu.device.cast()?;
+        unsafe {
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let context = factory
+                .CreateDevice(&dxgi)?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok(Self {
+                brush: context.CreateSolidColorBrush(&color(WHITE, 1.0), None)?,
+                shadow: context.CreateEffect(&CLSID_D2D1Shadow)?,
+                fonts: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                context,
+            })
+        }
+    }
+
+    pub fn canvas(&self, surface: Surface) -> Result<Canvas> {
+        let buffer: IDXGISurface = surface.buffer()?;
+        let options = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        let target = unsafe {
+            self.context
+                .CreateBitmapFromDxgiSurface(&buffer, Some(&bitmap_properties(options)))?
+        };
+        Ok(Canvas { surface, target })
+    }
+
+    /// Uses the first of these font families that is installed.
+    pub fn font(&self, families: &[&str], weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<Font> {
+        unsafe {
+            let mut installed = None;
+            self.fonts.GetSystemFontCollection(&mut installed, false)?;
+            let installed = created(installed)?;
+            let family = families
+                .iter()
+                .map(|name| HSTRING::from(*name))
+                .find(|name| {
+                    let (mut index, mut exists) = (0, BOOL::default());
+                    installed
+                        .FindFamilyName(name, &mut index, &mut exists)
+                        .is_ok()
+                        && exists.as_bool()
+                })
+                .unwrap_or_else(|| HSTRING::from("Segoe UI"));
+            let format = self.fonts.CreateTextFormat(
+                &family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )?;
+            let space = self
+                .measure(" ", &format)?
+                .1
+                .widthIncludingTrailingWhitespace;
+            Ok(Font {
+                format,
+                size,
+                space,
+            })
+        }
+    }
+
+    fn measure(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+    ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let layout = self
+                .fonts
+                .CreateTextLayout(&text, format, UNLIMITED, UNLIMITED)?;
+            layout.GetMetrics(&mut metrics)?;
+            Ok((layout, metrics))
+        }
+    }
+
+    /// Must not be called while painting a canvas.
+    pub fn sprite(&self, text: &str, font: &Font) -> Result<Sprite> {
+        let (layout, metrics) = self.measure(text, &font.format)?;
+        let padding = (font.size * PADDING).ceil();
+        let (width, height) = (metrics.widthIncludingTrailingWhitespace, metrics.height);
+        let pixels =
+            |length: f32| ((length + 2.0 * padding).ceil() as u32).clamp(1, MAX_SPRITE_SIZE);
+        let size = D2D_SIZE_U {
+            width: pixels(width),
+            height: pixels(height),
+        };
+        let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
+        let context = &self.context;
+        unsafe {
+            let text = context.CreateBitmap(size, None, 0, &properties)?;
+            let shadow = context.CreateBitmap(size, None, 0, &properties)?;
+            self.paint_on(&text, || {
+                self.brush.SetColor(&color(WHITE, 1.0));
+                let origin = Vector2 {
+                    X: padding,
+                    Y: padding,
+                };
+                context.DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            })?;
+            let blur = (font.size * SHADOW_BLUR).to_ne_bytes();
+            self.shadow.SetValue(
+                D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &blur,
+            )?;
+            self.shadow.SetInput(0, &text, true);
+            let blurred = self.shadow.GetOutput()?;
+            self.paint_on(&shadow, || {
+                for _ in 0..SHADOW_PASSES {
+                    context.DrawImage(
+                        &blurred,
+                        None,
+                        None,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                }
+            })?;
+            // Let go of the word's bitmap, so it is freed along with the sprite.
+            self.shadow.SetInput(0, None, true);
+            Ok(Sprite {
+                text,
+                shadow,
+                width,
+                height,
+                padding,
+            })
+        }
+    }
+
+    /// Clears the canvas and draws on it. Present its surface afterwards.
+    pub fn paint(&self, canvas: &Canvas, draw: impl FnOnce()) -> Result<()> {
+        self.paint_on(&canvas.target, draw)
+    }
+
+    fn paint_on(&self, target: &ID2D1Bitmap1, draw: impl FnOnce()) -> Result<()> {
+        unsafe {
+            self.context.SetTarget(target);
+            self.context.BeginDraw();
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.Clear(None);
+            draw();
+            let result = self.context.EndDraw(None, None);
+            self.context.SetTarget(None);
+            result
+        }
+    }
+
+    pub fn draw_shadow(&self, sprite: &Sprite, pose: Pose, alpha: f32) {
+        let area = sprite.area(0.0, 1.0);
+        unsafe {
+            self.context.SetTransform(&sprite.transform(pose));
+            let smooth = D2D1_INTERPOLATION_MODE_LINEAR;
+            self.context.DrawBitmap(
+                &sprite.shadow,
+                Some(&area.1),
+                alpha,
+                smooth,
+                Some(&area.0),
+                None,
+            );
+        }
+    }
+
+    pub fn draw_text(&self, sprite: &Sprite, pose: Pose, rgb: Rgb, alpha: f32) {
+        self.draw_part(sprite, pose, rgb, alpha, 0.0, 1.0);
+    }
+
+    /// Draws a vertical slice of a word, given as fractions of its width.
+    pub fn draw_part(&self, sprite: &Sprite, pose: Pose, rgb: Rgb, alpha: f32, from: f32, to: f32) {
+        if alpha <= 0.0 || to <= from {
+            return;
+        }
+        let area = sprite.area(from, to);
+        unsafe {
+            self.context.SetTransform(&sprite.transform(pose));
+            self.brush.SetColor(&color(rgb, alpha));
+            // Direct2D refuses to draw masks in any other mode; their soft edges are in the bitmap.
+            self.context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.context
+                .FillOpacityMask(&sprite.text, &self.brush, Some(&area.1), Some(&area.0));
+            self.context
+                .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn fill_box(&self, area: D2D_RECT_F, radius: f32, rgb: Rgb, alpha: f32) {
+        unsafe {
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.brush.SetColor(&color(rgb, alpha));
+            self.context
+                .FillRoundedRectangle(&rounded(area, radius), &self.brush);
+        }
+    }
+
+    pub fn outline_box(&self, area: D2D_RECT_F, radius: f32, rgb: Rgb, alpha: f32, width: f32) {
+        unsafe {
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.brush.SetColor(&color(rgb, alpha));
+            self.context
+                .DrawRoundedRectangle(&rounded(area, radius), &self.brush, width, None);
+        }
+    }
+}
+
+impl Sprite {
+    /// The slice between two fractions of the word's width, in the bitmap and around the word.
+    /// Outer edges include the padding.
+    fn area(&self, from: f32, to: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+        let left = if from <= 0.0 {
+            -self.padding
+        } else {
+            from * self.width
+        };
+        let right = if to >= 1.0 {
+            self.width + self.padding
+        } else {
+            to * self.width
+        };
+        let around = D2D_RECT_F {
+            left,
+            top: -self.padding,
+            right,
+            bottom: self.height + self.padding,
+        };
+        let in_bitmap = D2D_RECT_F {
+            left: around.left + self.padding,
+            top: 0.0,
+            right: around.right + self.padding,
+            bottom: around.bottom + self.padding,
+        };
+        (in_bitmap, around)
+    }
+
+    fn transform(&self, Pose { x, y, scale }: Pose) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: x + self.width / 2.0 * (1.0 - scale),
+            M32: y + self.height / 2.0 * (1.0 - scale),
+        }
+    }
+}
+
+fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn color([r, g, b]: Rgb, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: DPI,
+        dpiY: DPI,
+        bitmapOptions: options,
+        colorContext: ManuallyDrop::new(None),
+    }
+}
