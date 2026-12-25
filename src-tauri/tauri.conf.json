@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Afterglow",
+  "identifier": "com.afterglow.desktop",
+  "app": {
+    "windows": [],
+    "security": { "csp": "default-src 'self'" }
+  },
+  "bundle": { "icon": ["icons/icon.ico"] }
+}
