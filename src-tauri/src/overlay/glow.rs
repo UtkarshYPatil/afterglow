@@ -15,7 +15,7 @@ const SHADER: &str = include_str!("glow.hlsl");
 const REACH: f32 = 150.0;
 const CORNER: f32 = 28.0;
 /// Strips on opposite edges must never meet, even on a tiny monitor.
-const MAX_REACH_SHARE: f32 = 1.0 / 3.0;
+const MAX_REACH_SHARE: f32 = 0.45;
 /// Width of the bright line at the edge, relative to how far the glow extends.
 const RIM_SHARE: f32 = 0.08;
 
@@ -98,9 +98,16 @@ struct Strip {
 }
 
 impl Glow {
-    /// `scale` is the monitor's display scaling, 1.0 for 100%.
-    pub fn new(gpu: &Gpu, layers: &Layers, [width, height]: [u32; 2], scale: f32) -> Result<Self> {
-        let reach = reach_for(width, height, scale);
+    /// `scale` is the monitor's display scaling, and `thickness` what the user chose. Both are 1.0
+    /// for normal.
+    pub fn new(
+        gpu: &Gpu,
+        layers: &Layers,
+        [width, height]: [u32; 2],
+        scale: f32,
+        thickness: f32,
+    ) -> Result<Self> {
+        let reach = reach_for(width, height, scale * thickness);
         let strips = strip_rects(width, height, reach)
             .into_iter()
             .map(|(offset, size)| {
@@ -211,7 +218,7 @@ mod tests {
     fn reach_follows_display_scaling_but_never_fills_the_screen() {
         assert_eq!(reach_for(2560, 1600, 1.0), 150);
         assert_eq!(reach_for(2560, 1600, 1.5), 225);
-        assert_eq!(reach_for(300, 90, 3.0), 30);
+        assert_eq!(reach_for(300, 90, 3.0), 40);
     }
 
     #[test]

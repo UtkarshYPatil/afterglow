@@ -68,6 +68,14 @@ const LINES: [&[(&str, f32)]; 5] = [
     &[("يا", 0.3), ("قمر", 0.4), ("الليل", 0.6)],
 ];
 
+fn plain(style: Style) -> Choice {
+    Choice {
+        style,
+        size: 1.0,
+        font: None,
+    }
+}
+
 fn song() -> Arc<Lyrics> {
     let mut at = 1.0;
     let lines = LINES.iter().map(|line| {
@@ -117,11 +125,13 @@ fn draws_every_style() {
             continue;
         }
         let surface = Surface::new(&tools.gpu, [0, 0], SCREEN).unwrap();
-        let mut layer = LyricsLayer::new(&tools, surface, 1.25).unwrap();
+        let mut layer = LyricsLayer::new(&tools, surface, [0.0; 2], 1.25).unwrap();
         let show = |layer: &mut LyricsLayer, time: f32, step: f32| {
             let lyrics = lyrics.clone();
             let song = Song { lyrics, time };
-            layer.update(&tools.ink, Some((style, song)), step).unwrap();
+            layer
+                .update(&tools.ink, Some((plain(style), song)), step)
+                .unwrap();
             layer.paint(&tools, COLORS).unwrap();
         };
         // Fade in first.
@@ -155,11 +165,13 @@ fn times_every_style() {
     let lyrics = song();
     for style in STYLES {
         let surface = Surface::new(&tools.gpu, [0, 0], [2560, 1600]).unwrap();
-        let mut layer = LyricsLayer::new(&tools, surface, 1.5).unwrap();
+        let mut layer = LyricsLayer::new(&tools, surface, [0.0; 2], 1.5).unwrap();
         let mut show = |time: f32| {
             let lyrics = lyrics.clone();
             let song = Song { lyrics, time };
-            layer.update(&tools.ink, Some((style, song)), 0.1).unwrap();
+            layer
+                .update(&tools.ink, Some((plain(style), song)), 0.1)
+                .unwrap();
             layer.paint(&tools, COLORS).unwrap();
         };
         // The first time around, words still have to be prepared.

@@ -47,6 +47,18 @@ pub fn from_cover(bytes: &[u8]) -> ImageResult<[Color; 2]> {
     Ok(pick(small.pixels().map(|p| p.0)))
 }
 
+/// A color picked by the user, as "#rrggbb".
+pub fn from_hex(text: &str) -> Option<Color> {
+    let digits = text.strip_prefix('#').filter(|d| d.len() == 6)?;
+    // Parsing alone would let a sign through.
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let number = u32::from_str_radix(digits, 16).ok()?;
+    let [_, rgb @ ..] = number.to_be_bytes();
+    Some(rgb.map(|v| (f32::from(v) / 255.0).powf(2.2)))
+}
+
 /// Sums of OKLab a and b for pixels of similar hue. Weighting by squared colorfulness keeps
 /// a large, nearly black or gray background from outvoting the colors people notice.
 #[derive(Clone, Copy, Default)]
@@ -265,6 +277,18 @@ mod tests {
         let [first, bridge, second] = with_bridge(pink_and_teal);
         assert_eq!([first, second], pink_and_teal);
         assert!(spread(bridge) > 0.4, "{bridge:?}");
+    }
+
+    #[test]
+    fn reads_picked_colors_and_nothing_else() {
+        assert_eq!(from_hex("#ff0000"), Some([1.0, 0.0, 0.0]));
+        assert!(
+            from_hex("#808080").unwrap()[0] < 0.3,
+            "stored as linear light"
+        );
+        for wrong in ["", "#", "ff0000", "#ff00", "#gg0000", "#+f0000", "#éé00"] {
+            assert_eq!(from_hex(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

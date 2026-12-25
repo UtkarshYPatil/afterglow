@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>Afterglow settings</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="main.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <p id="song" aria-live="polite"></p>
+    </header>
+    <main>
+      <section aria-labelledby="lyrics-title">
+        <h2 id="lyrics-title">Lyrics</h2>
+        <label class="row">
+          <span>Show lyrics</span>
+          <input type="checkbox" class="switch" data-setting="show_lyrics" />
+        </label>
+        <fieldset class="block">
+          <legend>Style</legend>
+          <div id="styles" class="tiles"></div>
+        </fieldset>
+        <label class="row">
+          <span>Size</span>
+          <input type="range" min="50" max="150" step="10" data-setting="lyrics_size" />
+          <output></output>
+        </label>
+        <label class="row">
+          <span>Font <small>Codestyle always uses its own</small></span>
+          <select id="font" data-setting="lyrics_font">
+            <option value="">The style’s own</option>
+          </select>
+        </label>
+        <div class="row">
+          <span id="color-label">Color</span>
+          <select data-colors="lyrics_color" aria-labelledby="color-label">
+            <option value="">From the album cover</option>
+            <option value="own">My own</option>
+          </select>
+          <input type="color" value="#8ab4ff" aria-label="Lyrics color" />
+        </div>
+      </section>
+
+      <section aria-labelledby="timing-title">
+        <h2 id="timing-title">Lyrics timing</h2>
+        <div class="row" id="song-delay">
+          <span>This song <small>For lyrics that are off</small></span>
+          <span class="stepper">
+            <button type="button" data-step="-1" aria-label="This song: show lyrics 0.1 seconds earlier">−</button>
+            <output aria-live="polite"></output>
+            <button type="button" data-step="1" aria-label="This song: show lyrics 0.1 seconds later">+</button>
+            <button type="button" data-step="0">Reset</button>
+          </span>
+        </div>
+        <div class="row" id="delay">
+          <span>All songs <small>For Bluetooth speakers; also moves the beat</small></span>
+          <span class="stepper">
+            <button type="button" data-step="-1" aria-label="All songs: 0.1 seconds earlier">−</button>
+            <output aria-live="polite"></output>
+            <button type="button" data-step="1" aria-label="All songs: 0.1 seconds later">+</button>
+            <button type="button" data-step="0">Reset</button>
+          </span>
+        </div>
+      </section>
+
+      <section aria-labelledby="glow-title">
+        <h2 id="glow-title">Edge glow</h2>
+        <fieldset class="block">
+          <legend>Movement</legend>
+          <div id="modes" class="tiles"></div>
+        </fieldset>
+        <label class="row">
+          <span>Strength</span>
+          <input type="range" min="10" max="150" step="10" data-setting="glow_strength" />
+          <output></output>
+        </label>
+        <label class="row">
+          <span>Thickness</span>
+          <input type="range" min="20" max="200" step="10" data-setting="glow_thickness" />
+          <output></output>
+        </label>
+        <div class="row">
+          <span id="glow-label">Colors</span>
+          <select data-colors="glow_colors" aria-labelledby="glow-label">
+            <option value="">From the album cover</option>
+            <option value="own">My own</option>
+          </select>
+          <input type="color" value="#6a5cff" aria-label="First glow color" />
+          <input type="color" value="#ff5c7a" aria-label="Second glow color" />
+        </div>
+      </section>
+
+      <section aria-labelledby="screens-title">
+        <h2 id="screens-title">Screens</h2>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Screen</th>
+              <th scope="col">Lyrics</th>
+              <th scope="col">Glow</th>
+            </tr>
+          </thead>
+          <tbody id="displays"></tbody>
+        </table>
+        <label class="row">
+          <span>Hide while an app is full screen <small>Games, videos and presentations</small></span>
+          <input type="checkbox" class="switch" data-setting="hide_in_full_screen" />
+        </label>
+      </section>
+    </main>
+    <p id="problem" role="alert" hidden></p>
+  </body>
+</html>

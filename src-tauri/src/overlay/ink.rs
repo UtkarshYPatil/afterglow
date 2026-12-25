@@ -1,6 +1,9 @@
 //! Text and shapes for lyrics, drawn with Direct2D.
 
-use std::{cell::Cell, mem::ManuallyDrop};
+use std::{
+    cell::{Cell, RefCell},
+    mem::ManuallyDrop,
+};
 
 use windows::{
     Win32::Graphics::{
@@ -47,6 +50,8 @@ pub struct Ink {
     shadow: ID2D1Effect,
     /// Where on the canvas everything is drawn from.
     origin: Cell<[f32; 2]>,
+    /// The font that the user chose, if any.
+    family: RefCell<Option<String>>,
 }
 
 /// The icon font, which is part of this program rather than installed.
@@ -117,6 +122,7 @@ impl Ink {
                 context,
                 device: gpu.device.clone(),
                 origin: Cell::default(),
+                family: RefCell::default(),
             })
         }
     }
@@ -135,8 +141,29 @@ impl Ink {
         })
     }
 
-    /// Uses the first of these font families that is installed.
+    /// From now on, uses this font instead of those that styles ask for.
+    pub fn set_family(&self, family: Option<String>) {
+        *self.family.borrow_mut() = family;
+    }
+
+    /// The user's font, or the first of these font families that is installed.
     pub fn font(&self, families: &[&str], weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<Font> {
+        let family = self.family.borrow();
+        let families: Vec<&str> = family
+            .as_deref()
+            .into_iter()
+            .chain(families.iter().copied())
+            .collect();
+        self.exact_font(&families, weight, size)
+    }
+
+    /// The first of these font families that is installed, whatever the user chose.
+    pub fn exact_font(
+        &self,
+        families: &[&str],
+        weight: DWRITE_FONT_WEIGHT,
+        size: f32,
+    ) -> Result<Font> {
         unsafe {
             let mut installed = None;
             let fonts: IDWriteFactory = self.fonts.cast()?;
@@ -590,4 +617,23 @@ fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
         bitmapOptions: options,
         colorContext: ManuallyDrop::new(None),
     }
+}
+
+/// The names of all installed font families.
+pub fn font_families() -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    unsafe {
+        let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut installed = None;
+        fonts.GetSystemFontCollection(&mut installed, false)?;
+        let installed = created(installed)?;
+        for i in 0..installed.GetFontFamilyCount() {
+            let family = installed.GetFontFamily(i)?.GetFamilyNames()?;
+            let mut name = vec![0; family.GetStringLength(0)? as usize + 1];
+            family.GetString(0, &mut name)?;
+            names.push(String::from_utf16_lossy(&name[..name.len() - 1]));
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    Ok(names)
 }

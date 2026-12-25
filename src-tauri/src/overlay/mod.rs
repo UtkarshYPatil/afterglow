@@ -36,12 +36,16 @@ use dots::Dots;
 use glow::{Glow, Look, Shader};
 use gpu::{Gpu, Layers};
 use ink::Ink;
-pub use lyrics::Style;
+pub use ink::font_families;
+pub use lyrics::{Choice, Style};
 use lyrics::{LyricsLayer, Song};
 use stage::Stage;
 use window::{Blocked, Monitor, Window};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// After this long without anything to show, everything on the graphics card is let go. It can
+/// then sleep, which matters on laptops. Starting again takes a fraction of a second.
+const RELEASE_DELAY: Duration = Duration::from_secs(20);
 /// How often to look for full-screen apps and come back above the taskbar.
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// Windows announces a new front window before it has finished moving up, so look twice.
@@ -124,16 +128,43 @@ impl Motion {
     }
 }
 
+/// What the user chose.
+#[derive(Clone)]
+pub struct Config {
+    pub mode: Mode,
+    /// From 0 to 1.5, where 1.0 is normal.
+    pub strength: f32,
+    pub thickness: f32,
+    /// None for those of the album cover.
+    pub glow_colors: Option<[Color; 2]>,
+    /// None hides the lyrics.
+    pub lyrics: Option<Choice>,
+    pub lyrics_color: Option<Color>,
+    pub delays: Delays,
+    /// Names of monitors. If none of them is connected, the glow is on all monitors and the
+    /// lyrics are on the main one.
+    pub glow_on: Vec<String>,
+    pub lyrics_on: Vec<String>,
+    pub hide_in_full_screen: bool,
+}
+
+impl Config {
+    /// Whether the windows for this can stay as they are for another configuration.
+    fn fits(&self, other: &Self) -> bool {
+        self.thickness == other.thickness
+            && self.glow_on == other.glow_on
+            && self.lyrics_on == other.lyrics_on
+    }
+}
+
 #[derive(Clone)]
 struct Wanted {
     playing: bool,
-    colors: [Color; 3],
-    mode: Mode,
-    /// None hides the lyrics.
-    style: Option<Style>,
+    /// Of the album.
+    colors: [Color; 2],
     lyrics: Option<Arc<Lyrics>>,
     clock: Option<SongClock>,
-    delays: Delays,
+    config: Config,
 }
 
 /// How much later to show things than the player says, in seconds.
@@ -155,16 +186,14 @@ struct Shared {
 }
 
 impl Overlay {
-    pub fn start(mode: Mode, style: Option<Style>, delays: Delays) -> Result<Self> {
+    pub fn start(config: Config) -> Result<Self> {
         let shared = Arc::new(Shared {
             wanted: Mutex::new(Wanted {
                 playing: false,
-                colors: palette::with_bridge(palette::DEFAULT),
-                mode,
-                style,
+                colors: palette::DEFAULT,
                 lyrics: None,
                 clock: None,
-                delays,
+                config,
             }),
             changed: Event::new()?,
         });
@@ -173,7 +202,9 @@ impl Overlay {
             let _listener = Window::listener()
                 .inspect_err(|e| eprintln!("the glow won't notice the screen locking: {e}"));
             loop {
-                // Returns normally when the monitors changed and the windows need rebuilding.
+                rest(&for_thread);
+                // Returns normally when there is nothing to show for a while, or when the monitors
+                // changed and the windows need rebuilding.
                 if let Err(e) = run(&for_thread) {
                     eprintln!("overlay stopped, restarting: {e}");
                     thread::sleep(RETRY_DELAY);
@@ -207,20 +238,12 @@ impl Overlay {
         self.update(|w| w.lyrics = lyrics);
     }
 
-    pub fn set_style(&self, style: Option<Style>) {
-        self.update(|w| w.style = style);
-    }
-
-    pub fn set_delays(&self, delays: Delays) {
-        self.update(|w| w.delays = delays);
-    }
-
     pub fn set_colors(&self, colors: [Color; 2]) {
-        self.update(|w| w.colors = palette::with_bridge(colors));
+        self.update(|w| w.colors = colors);
     }
 
-    pub fn set_mode(&self, mode: Mode) {
-        self.update(|w| w.mode = mode);
+    pub fn configure(&self, config: Config) {
+        self.update(|w| w.config = config);
     }
 
     fn update(&self, change: impl FnOnce(&mut Wanted)) {
@@ -263,7 +286,7 @@ impl Tools {
 /// One monitor's window and what is in it.
 struct Screen {
     // Fields drop in order: the contents go before the window they are attached to.
-    glow: Glow,
+    glow: Option<Glow>,
     lyrics: Option<LyricsLayer>,
     _layers: Layers,
     window: Window,
@@ -276,26 +299,88 @@ struct Screen {
 struct Frame {
     look: Look,
     glow: bool,
-    lyrics: Option<(Style, Song)>,
+    lyrics: Option<(Choice, Song)>,
+    lyrics_colors: [Color; 2],
     /// Seconds since the last frame.
     step: f32,
 }
 
+/// Which of the monitors were chosen by name. If none was, `usual` decides.
+fn chosen(monitors: &[Monitor], names: &[String], usual: impl Fn(&Monitor) -> bool) -> Vec<bool> {
+    let named = |monitor: &Monitor| names.contains(&monitor.name);
+    let any = monitors.iter().any(named);
+    monitors
+        .iter()
+        .map(|monitor| if any { named(monitor) } else { usual(monitor) })
+        .collect()
+}
+
+/// A monitor for the user to choose, and what is on it now.
+#[derive(Serialize)]
+pub struct Display {
+    name: String,
+    label: String,
+    glow: bool,
+    lyrics: bool,
+}
+
+/// The connected monitors, from left to right.
+pub fn displays(config: &Config) -> Vec<Display> {
+    let mut monitors = window::monitors();
+    monitors.sort_by_key(|m| (m.bounds.left, m.bounds.top));
+    let glow_on = chosen(&monitors, &config.glow_on, |_| true);
+    let lyrics_on = chosen(&monitors, &config.lyrics_on, Monitor::is_primary);
+    monitors
+        .iter()
+        .zip(glow_on.into_iter().zip(lyrics_on))
+        .enumerate()
+        .map(|(i, (monitor, (glow, lyrics)))| Display {
+            name: monitor.name.clone(),
+            label: format!(
+                "Screen {}, {} × {}{}",
+                i + 1,
+                monitor.bounds.right - monitor.bounds.left,
+                monitor.bounds.bottom - monitor.bounds.top,
+                if monitor.is_primary() { " (main)" } else { "" }
+            ),
+            glow,
+            lyrics,
+        })
+        .collect()
+}
+
+/// Makes the windows that a configuration needs.
+fn screens(tools: &Tools, monitors: Vec<Monitor>, config: &Config) -> Result<Vec<Screen>> {
+    let glow_on = chosen(&monitors, &config.glow_on, |_| true);
+    let lyrics_on = chosen(&monitors, &config.lyrics_on, Monitor::is_primary);
+    monitors
+        .into_iter()
+        .zip(glow_on.into_iter().zip(lyrics_on))
+        .filter(|(_, (glow, lyrics))| *glow || *lyrics)
+        .map(|(monitor, (glow, lyrics))| {
+            let thickness = glow.then_some(config.thickness);
+            Screen::new(tools, monitor, thickness, lyrics)
+        })
+        .collect()
+}
+
 impl Screen {
-    fn new(tools: &Tools, monitor: Monitor) -> Result<Self> {
+    /// Without a thickness, there is no glow.
+    fn new(tools: &Tools, monitor: Monitor, thickness: Option<f32>, lyrics: bool) -> Result<Self> {
         let window = Window::new(monitor.bounds)?;
         let size = [
             (monitor.bounds.right - monitor.bounds.left) as u32,
             (monitor.bounds.bottom - monitor.bounds.top) as u32,
         ];
         let layers = Layers::new(&tools.gpu, window.0)?;
-        let glow = Glow::new(&tools.gpu, &layers, size, monitor.scale)?;
-        // Only the main monitor shows lyrics, until there is a setting to choose.
-        let lyrics = monitor
-            .is_primary()
+        let glow = thickness
+            .map(|thickness| Glow::new(&tools.gpu, &layers, size, monitor.scale, thickness))
+            .transpose()?;
+        let lyrics = lyrics
             .then(|| {
                 let surface = layers.add(&tools.gpu, [0, 0], size)?;
-                LyricsLayer::new(tools, surface, monitor.scale)
+                let position = [monitor.bounds.left as f32, monitor.bounds.top as f32];
+                LyricsLayer::new(tools, surface, position, monitor.scale)
             })
             .transpose()?;
         layers.apply(&tools.gpu)?;
@@ -313,7 +398,7 @@ impl Screen {
     /// Sleeps until Windows can take a frame, then draws it. Does nothing, without waiting,
     /// while there is nothing to show.
     fn draw(&mut self, tools: &Tools, frame: &Frame, visible: bool) -> Result<()> {
-        let target = f32::from(u8::from(visible && frame.glow));
+        let target = f32::from(u8::from(visible && frame.glow && self.glow.is_some()));
         self.glow_level = approach(self.glow_level, target, frame.step, FADE_TIME);
         if target == 0.0 && self.glow_level < INVISIBLE {
             self.glow_level = 0.0;
@@ -325,7 +410,7 @@ impl Screen {
         {
             lyrics = Some(layer);
         }
-        let glow = (self.glow_level > 0.0).then_some(&self.glow);
+        let glow = self.glow.as_ref().filter(|_| self.glow_level > 0.0);
         if glow.is_none() && lyrics.is_none() {
             if self.shown {
                 self.shown = false;
@@ -360,26 +445,37 @@ impl Screen {
             )?;
         }
         if let Some(layer) = lyrics {
-            let [first, _, second] = frame.look.colors;
-            layer.draw(tools, [first, second], vsyncs)?;
+            layer.draw(tools, frame.lyrics_colors, vsyncs)?;
         }
         Ok(())
     }
 }
 
+/// Sleeps until there is something to show.
+fn rest(shared: &Shared) {
+    loop {
+        window::pump_messages();
+        if shared.wanted().is_active(Instant::now()) {
+            return;
+        }
+        wait(shared, INFINITE);
+    }
+}
+
 fn run(shared: &Shared) -> Result<()> {
-    let monitors = window::monitors();
+    let connected = window::monitors();
+    let monitors = connected.clone();
     if monitors.is_empty() {
         thread::sleep(RETRY_DELAY);
         return Ok(());
     }
     let tools = Tools::new()?;
-    let mut screens = monitors
-        .into_iter()
-        .map(|monitor| Screen::new(&tools, monitor))
-        .collect::<Result<Vec<_>>>()?;
-    let mut colors = shared.wanted().colors;
-    let mut motion = shared.wanted().mode.at_rest();
+    let mut config = shared.wanted().config;
+    let mut screens = screens(&tools, monitors, &config)?;
+    let mut colors = shared.wanted().glow_colors();
+    let mut lyrics_colors = shared.wanted().lyrics_colors();
+    let mut motion = config.mode.at_rest();
+    let mut idle_since = None;
     let mut phase = 0.0;
     let mut beat = 0.0;
     let mut listener: Option<Listener> = None;
@@ -391,22 +487,23 @@ fn run(shared: &Shared) -> Result<()> {
     loop {
         window::pump_messages();
         // Compare, because Windows also sends these messages when nothing we use has changed.
-        if window::take_displays_changed()
-            && window::monitors()
-                .iter()
-                .ne(screens.iter().map(|s| &s.monitor))
-        {
+        if window::take_displays_changed() && window::monitors() != connected {
             return Ok(());
         }
         let wanted = shared.wanted();
+        if !wanted.config.fits(&config) {
+            // The old windows go first.
+            screens.clear();
+            screens = self::screens(&tools, connected.clone(), &wanted.config)?;
+        }
+        config = wanted.config.clone();
         let now = Instant::now();
         let step = (now - last_frame).as_secs_f32().min(MAX_STEP);
         last_frame = now;
 
-        let watched = wanted.playing && !window::nobody_can_see();
-        let glow = watched && wanted.mode != Mode::Off;
-        let lyrics = wanted.song(now).filter(|_| watched);
-        let active = glow || lyrics.is_some();
+        let active = wanted.is_active(now);
+        let glow = active && config.mode != Mode::Off;
+        let lyrics = wanted.song(now).filter(|_| active);
         let front_changed = window::take_front_changed();
         if active && (front_changed || now >= next_check) {
             next_check = now
@@ -423,74 +520,109 @@ fn run(shared: &Shared) -> Result<()> {
         }
 
         let glowing = screens.iter().any(|s| s.glow_level > 0.0);
-        if !screens.iter().any(|s| s.shown) {
-            colors = wanted.colors;
+        let shown = screens.iter().any(|s| s.shown);
+        if !shown {
+            colors = wanted.glow_colors();
+            lyrics_colors = wanted.lyrics_colors();
         }
         // Listen only while there is a glow to move.
-        let listen = glow && glowing && wanted.mode == Mode::Sync;
+        let listen = glow && glowing && config.mode == Mode::Sync;
         if listen != listener.is_some() {
             listener = listen.then(Listener::start).transpose()?;
             delayed_beats.clear();
         }
         let heard = listener.as_ref().map_or(0.0, Listener::take_beat);
-        let heard = hold_back(&mut delayed_beats, heard, now, wanted.delays.beats);
+        let heard = hold_back(&mut delayed_beats, heard, now, config.delays.beats);
         beat = beat_envelope(beat, heard, step);
 
-        colors = std::array::from_fn(|i| {
-            std::array::from_fn(|c| approach(colors[i][c], wanted.colors[i][c], step, COLOR_TIME))
-        });
-        motion = motion.approach(wanted.mode.at_rest(), step);
+        colors = blend(colors, wanted.glow_colors(), step);
+        lyrics_colors = blend(lyrics_colors, wanted.lyrics_colors(), step);
+        motion = motion.approach(config.mode.at_rest(), step);
         phase = (phase + (motion.speed + BEAT.speed * beat) * step) % TAU;
         let look = Look {
             colors,
             phase,
             extent: (motion.extent + BEAT.extent * beat).min(1.0),
-            brightness: (motion.brightness + BEAT.brightness * beat).min(1.0),
+            brightness: (motion.brightness + BEAT.brightness * beat).min(1.0) * config.strength,
         };
 
         let frame = Frame {
             look,
             glow,
             lyrics,
+            lyrics_colors,
             step,
         };
         for screen in &mut screens {
-            let visible = !blocked.includes(screen.monitor.handle);
+            let visible = match blocked {
+                Blocked::Monitor(_) => {
+                    !config.hide_in_full_screen || !blocked.includes(screen.monitor.handle)
+                }
+                _ => !blocked.includes(screen.monitor.handle),
+            };
             screen.draw(&tools, &frame, visible)?;
         }
 
         // While something is showing, drawing itself waits for the next frame.
-        if !screens.iter().any(|s| s.shown) {
+        if screens.iter().any(|s| s.shown) {
+            idle_since = None;
+            continue;
+        }
+        let pause = if active {
+            idle_since = None;
             let next_line = screens
                 .iter()
                 .filter_map(|s| s.lyrics.as_ref()?.time_to_next_line());
-            let pause = next_line
+            next_line
                 .fold(CHECK_INTERVAL.as_secs_f32(), f32::min)
-                .max(0.0);
-            wait(
-                shared,
-                if active {
-                    (pause * 1000.0) as u32
-                } else {
-                    INFINITE
-                },
-            );
-        }
+                .max(0.0)
+        } else {
+            let idle = now - *idle_since.get_or_insert(now);
+            match RELEASE_DELAY.checked_sub(idle) {
+                Some(left) if !left.is_zero() => left.as_secs_f32(),
+                _ => return Ok(()),
+            }
+        };
+        wait(shared, (pause * 1000.0).ceil() as u32);
     }
 }
 
 impl Wanted {
+    /// Whether there is anything to show, and anyone to see it.
+    fn is_active(&self, now: Instant) -> bool {
+        self.playing
+            && !window::nobody_can_see()
+            && (self.config.mode != Mode::Off || self.song(now).is_some())
+    }
+
+    fn glow_colors(&self) -> [Color; 3] {
+        palette::with_bridge(self.config.glow_colors.unwrap_or(self.colors))
+    }
+
+    fn lyrics_colors(&self) -> [Color; 2] {
+        self.config
+            .lyrics_color
+            .map_or(self.colors, |color| [color; 2])
+    }
+
     /// The lyrics to show at this moment. None if they are hidden or unknown.
-    fn song(&self, now: Instant) -> Option<(Style, Song)> {
-        let time = self.clock?.position(now) as f32 - self.delays.lyrics;
+    fn song(&self, now: Instant) -> Option<(Choice, Song)> {
+        let time = self.clock?.position(now) as f32 - self.config.delays.lyrics;
         Some((
-            self.style?,
+            self.config.lyrics.clone()?,
             Song {
                 lyrics: self.lyrics.clone()?,
                 time,
             },
         ))
     }
+}
+
+/// Moves colors smoothly toward others.
+fn blend<const N: usize>(from: [Color; N], to: [Color; N], step: f32) -> [Color; N] {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|c| approach(from[i][c], to[i][c], step, COLOR_TIME))
+    })
 }
 
 /// Holds each beat back by `delay` seconds, and returns the strongest one now due.
@@ -543,6 +675,71 @@ fn vsyncs_per_frame(refresh_hz: u32, fps: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rests_unless_there_is_something_to_show() {
+        let wanted = |playing: bool, mode: Mode, lyrics: bool| Wanted {
+            playing,
+            colors: palette::DEFAULT,
+            lyrics: lyrics.then(|| Arc::new(Lyrics { lines: Vec::new() })),
+            clock: Some(SongClock::new(
+                &media::Clock {
+                    playing,
+                    position: 0.0,
+                    duration: 200.0,
+                    rate: 1.0,
+                    can_seek: true,
+                    coarse: false,
+                },
+                Instant::now(),
+            )),
+            config: Config {
+                mode,
+                strength: 1.0,
+                thickness: 1.0,
+                glow_colors: None,
+                lyrics: Some(Choice {
+                    style: Style::Ship,
+                    size: 1.0,
+                    font: None,
+                }),
+                lyrics_color: None,
+                delays: Delays::default(),
+                glow_on: Vec::new(),
+                lyrics_on: Vec::new(),
+                hide_in_full_screen: true,
+            },
+        };
+        let active = |wanted: Wanted| wanted.is_active(Instant::now());
+        assert!(active(wanted(true, Mode::Sync, false)));
+        assert!(active(wanted(true, Mode::Off, true)));
+        assert!(!active(wanted(false, Mode::Sync, true)), "paused");
+        assert!(!active(wanted(true, Mode::Off, false)), "nothing to show");
+    }
+
+    #[test]
+    fn shows_things_on_the_chosen_monitors_or_the_usual_ones() {
+        let monitor = |name: &str, left: i32| Monitor {
+            handle: Default::default(),
+            name: name.into(),
+            bounds: windows::Win32::Foundation::RECT {
+                left,
+                ..Default::default()
+            },
+            scale: 1.0,
+            refresh_hz: 60,
+        };
+        let monitors = [monitor("A", 0), monitor("B", 1920)];
+        let on = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            chosen(&monitors, &names, Monitor::is_primary)
+        };
+        assert_eq!(on(&["B"]), [false, true]);
+        assert_eq!(on(&["A", "B"]), [true, true]);
+        assert_eq!(on(&[]), [true, false]);
+        assert_eq!(on(&["unplugged"]), [true, false]);
+        assert_eq!(on(&["B", "unplugged"]), [false, true]);
+    }
 
     #[test]
     fn spaces_frames_evenly_near_the_wanted_rate() {

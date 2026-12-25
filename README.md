@@ -24,11 +24,11 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - **Pictures that grow.** `scene.rs` has what Constellation, Branches and Web share: which lines belong to one picture, and words that shrink to a memory once they are sung. Their thin lines are drawn with Direct2D, below the words.
 - **Icons beside words.** `icons.rs` lists which English words get one and finds other forms of them ("stars", "dancing"). The icons are [Phosphor](https://phosphoricons.com) (MIT, `src-tauri/fonts/`), built into the program. Typing an icon's name in that font draws it.
 - **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
-- **WebView2 on demand.** Settings and the Now Playing card load when opened and unload when closed.
+- **WebView2 on demand.** Settings (and later the Now Playing card) load when opened and are gone when closed. The page is plain HTML, CSS and JavaScript in `ui/`, with no build step. It changes one setting at a time by its name in the settings file (`panel.rs`), and the overlay gets all of them as one `Config`.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
 - **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::draw` waits for exactly the surfaces it is about to draw.
 - **Pacing.** Laptops with variable refresh composite unevenly (6 to 16 ms measured on a 165 Hz one). Lyrics draw on every tick and animate by time, so positions stay right. A longer frame queue only added frames that were never shown.
-- **Idle means idle.** Paused, locked, display asleep or glow off: no audio capture, no rendering.
+- **Idle means idle.** Paused, locked, display asleep or everything off: no audio capture, no rendering. After 20 seconds of that, the overlay windows and everything on the graphics card are let go as well, so the card can sleep.
 
 ## Player quirks (seen live)
 
@@ -54,5 +54,5 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - [x] 4d: word icons, Visual, Fisheye Visual, Butter, Slot Machine and Silk styles
 - [x] 4e: Wall and Constellation redone, Branches, Web, Codestyle (replaces Typewriter) and Codestyle Visual
 - [x] 4f: Native Design, Record and Magnetic Rose styles
-- [ ] 5a: settings, monitor picker, idle optimizations
+- [x] 5a: settings window, monitor picker, idle optimizations
 - [ ] 5b: Now Playing card and cover styles

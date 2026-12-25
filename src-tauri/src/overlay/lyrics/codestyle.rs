@@ -80,7 +80,8 @@ impl Codestyle {
     pub fn new(ink: &Ink, scale: f32, icons: bool) -> Result<Self> {
         let families = ["Cascadia Mono", "Consolas"];
         let size = FONT_SIZE * scale;
-        let font = ink.font(&families, DWRITE_FONT_WEIGHT_SEMI_BOLD, size)?;
+        // Marks take the place of spaces, which only works if all letters are as wide.
+        let font = ink.exact_font(&families, DWRITE_FONT_WEIGHT_SEMI_BOLD, size)?;
         let mark = |text: &str| ink.sprite(text, &font);
         Ok(Self {
             marks: Marks {

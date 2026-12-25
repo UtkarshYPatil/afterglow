@@ -41,6 +41,7 @@ use super::{
     gpu::Surface,
     ink::{Canvas, Font, Ink, Pose, Rgb, Sprite, WHITE},
     stage::{self, Stage},
+    window,
 };
 use crate::{
     lyrics::{Line, Lyrics, Word},
@@ -60,8 +61,8 @@ const INVISIBLE: f32 = 0.01;
 const WIDTH_SHARE: f32 = 0.88;
 const HEIGHT_SHARE: f32 = 0.42;
 const BOTTOM_GAP_SHARE: f32 = 0.07;
-/// Height in unscaled pixels that the styles filling the screen need. On lower screens, they shrink.
-const STACK_HEIGHT: f32 = 700.0;
+/// Unscaled pixels that the styles filling the screen need. On smaller screens, they shrink.
+const STACK_SIZE: [f32; 2] = [1100.0, 700.0];
 /// Moves album colors toward white, so text stays readable.
 const ACCENT_LIGHTENING: f32 = 0.18;
 
@@ -106,6 +107,16 @@ pub enum Style {
     MagneticRose,
 }
 
+/// How the user wants the lyrics to look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub style: Style,
+    /// 1.0 is normal.
+    pub size: f32,
+    /// None for the style's own.
+    pub font: Option<String>,
+}
+
 /// What to show right now.
 #[derive(Clone)]
 pub struct Song {
@@ -141,6 +152,8 @@ struct Frame<'a> {
     /// Whatever is drawn here comes out between the two.
     dots: &'a Dots,
     size: [f32; 2],
+    /// Where the mouse is, in pixels from the top left of the monitor.
+    pointer: [f32; 2],
     /// Display scaling, 1.0 for 100%.
     scale: f32,
     time: f32,
@@ -258,8 +271,10 @@ pub struct LyricsLayer {
     canvas: Canvas,
     /// Position and size of the strip near the bottom.
     strip: ([f32; 2], [u32; 2]),
+    /// Of the monitor, in pixels from the top left of the main one.
+    position: [f32; 2],
     scale: f32,
-    look: Option<(Style, Box<dyn Look>)>,
+    look: Option<(Choice, Box<dyn Look>)>,
     song: Option<Song>,
     blocks: BTreeMap<usize, Block>,
     visits: Vec<Visit>,
@@ -268,8 +283,8 @@ pub struct LyricsLayer {
 }
 
 impl LyricsLayer {
-    /// `surface` covers the monitor, whose display scaling is `scale`.
-    pub fn new(tools: &Tools, surface: Surface, scale: f32) -> Result<Self> {
+    /// `surface` covers the monitor at this position, whose display scaling is `scale`.
+    pub fn new(tools: &Tools, surface: Surface, position: [f32; 2], scale: f32) -> Result<Self> {
         let [width, height] = surface.size.map(|v| v as f32);
         let strip = [(width * WIDTH_SHARE) as u32, (height * HEIGHT_SHARE) as u32];
         // Whole pixels keep text crisp.
@@ -278,6 +293,7 @@ impl LyricsLayer {
         Ok(Self {
             canvas: tools.ink.canvas(&tools.gpu, surface)?,
             strip: ([left, top], strip),
+            position,
             scale,
             look: None,
             song: None,
@@ -294,9 +310,9 @@ impl LyricsLayer {
 
     /// Moves to the given moment, fading out first if the song or style changed.
     /// Returns whether there is something new to draw.
-    pub fn update(&mut self, ink: &Ink, wanted: Option<(Style, Song)>, step: f32) -> Result<bool> {
-        let unchanged = wanted.as_ref().is_some_and(|(style, song)| {
-            self.look.as_ref().is_some_and(|(s, _)| s == style)
+    pub fn update(&mut self, ink: &Ink, wanted: Option<(Choice, Song)>, step: f32) -> Result<bool> {
+        let unchanged = wanted.as_ref().is_some_and(|(choice, song)| {
+            self.look.as_ref().is_some_and(|(c, _)| c == choice)
                 && self
                     .song
                     .as_ref()
@@ -306,7 +322,7 @@ impl LyricsLayer {
         if !unchanged && (self.level < INVISIBLE || self.visits.is_empty()) {
             self.level = 0.0;
             match wanted {
-                Some((style, song)) => self.switch_to(ink, style, song)?,
+                Some((choice, song)) => self.switch_to(ink, choice, song)?,
                 // A song that stands still must not decide when to wake up next.
                 None => self.song = None,
             }
@@ -322,16 +338,20 @@ impl LyricsLayer {
         Ok(!self.visits.is_empty() || !self.blank)
     }
 
-    fn switch_to(&mut self, ink: &Ink, style: Style, song: Song) -> Result<()> {
+    fn switch_to(&mut self, ink: &Ink, choice: Choice, song: Song) -> Result<()> {
         let same_song = self
             .song
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(&s.lyrics, &song.lyrics));
         // Anew for every song, as styles may remember things about its lines.
-        if !same_song || self.look.as_ref().is_none_or(|(s, _)| *s != style) {
-            let height = self.canvas.surface.size[1] as f32;
-            let stack_scale = self.scale.min(height / STACK_HEIGHT);
-            let look: Box<dyn Look> = match style {
+        if !same_song || self.look.as_ref().is_none_or(|(c, _)| *c != choice) {
+            let [width, height] = self.canvas.surface.size.map(|v| v as f32);
+            let scale = self.scale * choice.size;
+            // The user's size comes last, or it would do nothing on small screens.
+            let fits = (width / STACK_SIZE[0]).min(height / STACK_SIZE[1]);
+            let stack_scale = self.scale.min(fits) * choice.size;
+            ink.set_family(choice.font.clone());
+            let look: Box<dyn Look> = match choice.style {
                 Style::Ship => Box::new(ship::Ship::new(ink, stack_scale)?),
                 Style::Fisheye => Box::new(fisheye::Fisheye::new(ink, stack_scale, false)?),
                 Style::FisheyeVisual => Box::new(fisheye::Fisheye::new(ink, stack_scale, true)?),
@@ -345,7 +365,7 @@ impl LyricsLayer {
                 }
                 Style::Branches => Box::new(branches::Branches::new(ink, stack_scale)?),
                 Style::Web => Box::new(web::Web::new(ink, stack_scale)?),
-                Style::Glass => Box::new(glass::Glass::new(ink, self.scale)?),
+                Style::Glass => Box::new(glass::Glass::new(ink, scale)?),
                 Style::Constellation => {
                     Box::new(constellation::Constellation::new(ink, stack_scale)?)
                 }
@@ -360,7 +380,7 @@ impl LyricsLayer {
                     Box::new(magnet::Magnet::new(ink, stack_scale, magnet::Shape::Rose)?)
                 }
             };
-            self.look = Some((style, look));
+            self.look = Some((choice, look));
             self.blocks.clear();
         }
         self.song = Some(song);
@@ -383,6 +403,8 @@ impl LyricsLayer {
         };
         let size = size.map(|v| v as f32);
         self.prepare_lines(ink, size[0])?;
+        let pointer = window::pointer();
+        let pointer = std::array::from_fn(|i| pointer[i] - self.position[i]);
         let draw = || {
             if let (Some((_, look)), Some(song)) = (&self.look, &self.song) {
                 look.draw(&Frame {
@@ -390,6 +412,7 @@ impl LyricsLayer {
                     stage,
                     dots,
                     size,
+                    pointer,
                     scale: self.scale,
                     time: song.time,
                     level: self.level,

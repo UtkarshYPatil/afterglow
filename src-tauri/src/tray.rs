@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tauri::{
-    AppHandle, Wry,
+    AppHandle, Emitter, Wry,
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{TrayIcon, TrayIconBuilder},
 };
@@ -12,19 +12,20 @@ use crate::{
     app::App,
     media::Track,
     overlay::{Mode, Style},
+    panel,
     settings::Settings,
 };
 
 const NOTHING_PLAYING: &str = "No music playing";
 const MAX_LABEL_CHARS: usize = 60;
 
-const MODES: [(Mode, &str); 4] = [
+pub const MODES: [(Mode, &str); 4] = [
     (Mode::Sync, "Music sync"),
     (Mode::Flow, "Smooth flow"),
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const STYLES: [(Style, &str); 17] = [
+pub const STYLES: [(Style, &str); 17] = [
     (Style::Ship, "Ship"),
     (Style::Fisheye, "Fisheye"),
     (Style::Visual, "Visual"),
@@ -48,6 +49,7 @@ const STYLES: [(Style, &str); 17] = [
 #[derive(Clone, Copy)]
 enum Action {
     Exit,
+    OpenSettings,
     ToggleLyrics,
     SetStyle(Style),
     /// In tenths of a second.
@@ -60,7 +62,7 @@ enum Action {
 impl Action {
     fn apply(self, settings: &mut Settings, track: Option<&Track>) {
         match self {
-            Self::Exit => {}
+            Self::Exit | Self::OpenSettings => {}
             Self::ToggleLyrics => settings.show_lyrics = !settings.show_lyrics,
             Self::SetStyle(style) => settings.style = style,
             Self::Shift(tenths) => settings.set_delay(track, |delay| delay + tenths),
@@ -77,7 +79,7 @@ impl Action {
             Self::SetStyle(style) => settings.style == style,
             Self::ToggleAllSongs => settings.adjust_all_songs,
             Self::SetGlow(mode) => settings.glow == mode,
-            Self::Exit | Self::Shift(_) | Self::ResetTiming => false,
+            Self::Exit | Self::OpenSettings | Self::Shift(_) | Self::ResetTiming => false,
         }
     }
 }
@@ -125,9 +127,10 @@ impl Tray {
         for (mode, name) in MODES {
             glow.append(&entries.check(Action::SetGlow(mode), name)?)?;
         }
+        let settings = entries.button(Action::OpenSettings, "Settings…")?;
         let exit = entries.button(Action::Exit, "Exit")?;
         let (first, last) = (line()?, line()?);
-        let items: [&dyn IsMenuItem<Wry>; 8] = [
+        let items: [&dyn IsMenuItem<Wry>; 9] = [
             &now_playing,
             &first,
             &show_lyrics,
@@ -135,6 +138,7 @@ impl Tray {
             &timing_menu,
             &glow,
             &last,
+            &settings,
             &exit,
         ];
 
@@ -170,6 +174,7 @@ impl Tray {
                 .find_map(|(action, id)| (id == event.id()).then_some(*action));
             match action {
                 Some(Action::Exit) => handle.exit(0),
+                Some(Action::OpenSettings) => panel::open(handle),
                 Some(action) => {
                     app.change(|settings, track| action.apply(settings, track));
                     for_events.refresh(&app);
@@ -180,7 +185,7 @@ impl Tray {
         Ok(tray)
     }
 
-    /// Brings the menu up to date with the song and the settings.
+    /// Brings the menu and the settings window up to date with the song and the settings.
     pub fn refresh(&self, app: &App) {
         let (track, settings) = (app.track(), app.settings());
         let title = track.as_ref().map_or(NOTHING_PLAYING.into(), label);
@@ -196,7 +201,8 @@ impl Tray {
                 self.checks
                     .iter()
                     .try_for_each(|(action, item)| item.set_checked(action.is_checked(&settings)))
-            });
+            })
+            .and_then(|()| self.icon.app_handle().emit("changed", ()));
         if let Err(e) = result {
             eprintln!("could not update the tray menu: {e}");
         }
@@ -236,7 +242,7 @@ fn describe_timing(settings: &Settings, track: Option<&Track>) -> String {
     }
 }
 
-fn label(track: &Track) -> String {
+pub fn label(track: &Track) -> String {
     let full = match track.artist.as_str() {
         "" => track.title.clone(),
         artist => format!("{} — {artist}", track.title),

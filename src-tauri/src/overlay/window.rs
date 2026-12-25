@@ -58,9 +58,13 @@ pub fn take_front_changed() -> bool {
     FRONT_CHANGED.swap(false, Ordering::Relaxed)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Monitor {
     pub handle: HMONITOR,
+    /// What Windows calls it, such as "\\.\DISPLAY1".
+    /// shortcut: Windows may hand these out anew after docking, which moves things to another
+    /// screen. If that comes up, use the device path from QueryDisplayConfig.
+    pub name: String,
     pub bounds: RECT,
     /// Display scaling, 1.0 for 100%.
     pub scale: f32,
@@ -120,8 +124,10 @@ fn describe(handle: HMONITOR) -> Option<Monitor> {
         .ok()
         .ok()?;
     }
+    let length = info.szDevice.iter().position(|c| *c == 0);
     Some(Monitor {
         handle,
+        name: String::from_utf16_lossy(&info.szDevice[..length.unwrap_or(info.szDevice.len())]),
         bounds: info.monitorInfo.rcMonitor,
         scale: dpi as f32 / DEFAULT_DPI,
         refresh_hz: mode.dmDisplayFrequency,

@@ -8,7 +8,7 @@ use std::{
 use crate::{
     lyrics::Lookup,
     media::{Event, Track},
-    overlay::{Delays, Overlay},
+    overlay::{Choice, Config, Delays, Overlay},
     palette,
     settings::{Settings, Store},
 };
@@ -26,9 +26,7 @@ pub struct App {
 impl App {
     pub fn start(config: &Path, cache: &Path) -> windows::core::Result<Self> {
         let settings = Store::open(config.join("settings.json"));
-        let current = settings.get();
-        let style = current.show_lyrics.then_some(current.style);
-        let overlay = Overlay::start(current.glow, style, delays(&current, None))?;
+        let overlay = Overlay::start(config_for(&settings.get(), None))?;
         let for_lookup = overlay.clone();
         let lookup = Lookup::start(cache.join("lyrics"), move |lyrics| {
             println!("[lyrics] {} lines", lyrics.lines.len());
@@ -55,12 +53,16 @@ impl App {
 
     /// Changes the settings, and shows the result at once.
     pub fn change(&self, change: impl FnOnce(&mut Settings, Option<&Track>)) {
-        let track = self.track();
+        // Held until the end, or a new song in between could end up with the old one's timing.
+        let track = self.track.lock().unwrap_or_else(PoisonError::into_inner);
         let settings = self.settings.update(|s| change(s, track.as_ref()));
-        self.overlay.set_mode(settings.glow);
         self.overlay
-            .set_style(settings.show_lyrics.then_some(settings.style));
-        self.overlay.set_delays(delays(&settings, track.as_ref()));
+            .configure(config_for(&settings, track.as_ref()));
+    }
+
+    /// What the settings mean for the current song.
+    pub fn config(&self) -> Config {
+        config_for(&self.settings(), self.track().as_ref())
     }
 
     /// Reacts to the music player.
@@ -94,9 +96,36 @@ impl App {
         // In this order, so lyrics that arrive late can't land on the new song.
         self.lookup.forget();
         self.overlay.new_song();
+        let mut current = self.track.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = track;
         self.overlay
-            .set_delays(delays(&self.settings.get(), track.as_ref()));
-        *self.track.lock().unwrap_or_else(PoisonError::into_inner) = track;
+            .configure(config_for(&self.settings.get(), current.as_ref()));
+    }
+}
+
+/// Percentages outside of these would only come from editing the file by hand.
+fn share(percent: u32, least: u32, most: u32) -> f32 {
+    percent.clamp(least, most) as f32 / 100.0
+}
+
+fn config_for(settings: &Settings, track: Option<&Track>) -> Config {
+    let color = |text: &String| palette::from_hex(text);
+    let glow_colors = settings.glow_colors.as_ref();
+    Config {
+        mode: settings.glow,
+        strength: share(settings.glow_strength, 10, 150),
+        thickness: share(settings.glow_thickness, 20, 200),
+        glow_colors: glow_colors.and_then(|[a, b]| Some([color(a)?, color(b)?])),
+        lyrics: settings.show_lyrics.then(|| Choice {
+            style: settings.style,
+            size: share(settings.lyrics_size, 50, 150),
+            font: settings.lyrics_font.clone(),
+        }),
+        lyrics_color: settings.lyrics_color.as_ref().and_then(color),
+        delays: delays(settings, track),
+        glow_on: settings.glow_monitors.clone(),
+        lyrics_on: settings.lyrics_monitors.clone(),
+        hide_in_full_screen: settings.hide_in_full_screen,
     }
 }
 

@@ -12,10 +12,7 @@ use super::{
     stack::{self, SHADOW},
     stage::Tone,
 };
-use crate::overlay::{
-    dots::{Cloud, Dot, LONG_AGO, NEVER, View},
-    window,
-};
+use crate::overlay::dots::{Cloud, Dot, LONG_AGO, NEVER, View};
 
 /// Everything else is relative to this.
 const FONT_SIZE: f32 = 56.0;
@@ -243,7 +240,7 @@ impl Magnet {
                 screen: frame.size,
                 middle: frame.size.map(|v| v / 2.0),
                 pivot: self.pivot(),
-                pointer: window::pointer(),
+                pointer: frame.pointer,
                 color: mix(WHITE, stack::tint(frame.accents[0]), 0.5),
                 level: frame.presence(),
                 time: frame.time,

@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     media::Track,
@@ -18,8 +19,22 @@ use crate::{
 #[serde(default)]
 pub struct Settings {
     pub glow: Mode,
+    /// In percent.
+    pub glow_strength: u32,
+    pub glow_thickness: u32,
+    /// As "#rrggbb". None for those of the album cover.
+    pub glow_colors: Option<[String; 2]>,
+    /// Names of monitors. None of them connected, or an empty list, means the usual ones.
+    pub glow_monitors: Vec<String>,
     pub show_lyrics: bool,
     pub style: Style,
+    /// In percent.
+    pub lyrics_size: u32,
+    /// None for the style's own.
+    pub lyrics_font: Option<String>,
+    pub lyrics_color: Option<String>,
+    pub lyrics_monitors: Vec<String>,
+    pub hide_in_full_screen: bool,
     /// Delay for every song, in tenths of a second. Positive is later, as for Bluetooth speakers.
     pub delay: i32,
     /// Extra delay for single songs whose lyrics are mistimed.
@@ -32,8 +47,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             glow: Mode::Sync,
+            glow_strength: 100,
+            glow_thickness: 100,
+            glow_colors: None,
+            glow_monitors: Vec::new(),
             show_lyrics: true,
             style: Style::Ship,
+            lyrics_size: 100,
+            lyrics_font: None,
+            lyrics_color: None,
+            lyrics_monitors: Vec::new(),
+            hide_in_full_screen: true,
             delay: 0,
             song_delays: BTreeMap::new(),
             adjust_all_songs: false,
@@ -53,13 +77,29 @@ impl Settings {
     pub fn set_delay(&mut self, track: Option<&Track>, change: impl FnOnce(i32) -> i32) {
         if self.adjust_all_songs {
             self.delay = change(self.delay);
-            return;
+        } else {
+            self.set_song_delay(track, change);
         }
+    }
+
+    /// Does nothing without a song.
+    pub fn set_song_delay(&mut self, track: Option<&Track>, change: impl FnOnce(i32) -> i32) {
         let Some(track) = track else { return };
         match change(self.song_delay(Some(track))) {
             0 => self.song_delays.remove(&song_key(track)),
             delay => self.song_delays.insert(song_key(track), delay),
         };
+    }
+}
+
+impl Settings {
+    /// Changes the setting with this name in the file. Changes nothing if there is no such setting
+    /// or the value doesn't fit it.
+    pub fn set(&mut self, name: &str, value: Value) -> Result<(), String> {
+        let mut all = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+        *all.get_mut(name).ok_or("there is no such setting")? = value;
+        *self = serde_json::from_value(all).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -159,6 +199,30 @@ mod tests {
         );
         settings.set_delay(None, |d| d + 1);
         assert_eq!(settings.song_delay(None), 0);
+    }
+
+    #[test]
+    fn changes_settings_by_name_but_only_to_what_fits() {
+        let mut settings = Settings::default();
+        settings.set("glow_strength", 60.into()).unwrap();
+        settings.set("style", "web".into()).unwrap();
+        settings.set("lyrics_font", "Georgia".into()).unwrap();
+        settings.set("lyrics_font", Value::Null).unwrap();
+        let expected = Settings {
+            glow_strength: 60,
+            style: Style::Web,
+            ..Settings::default()
+        };
+        assert_eq!(settings, expected);
+        for (name, value) in [
+            ("glow_strength", Value::from("much")),
+            ("glow_strength", Value::from(-5)),
+            ("style", Value::from("no such style")),
+            ("no such setting", Value::from(1)),
+        ] {
+            assert!(settings.set(name, value).is_err(), "{name}");
+            assert_eq!(settings, expected);
+        }
     }
 
     #[test]
