@@ -272,6 +272,48 @@ impl Ink {
         }
     }
 
+    /// Places spread evenly over a word's letters, from its middle and from left to right. Waits
+    /// for the graphics card, so call this only while preparing words.
+    pub fn dots(&self, sprite: &Sprite, most: usize) -> Result<Vec<[f32; 2]>> {
+        let (mut desc, mut copy) = (D3D11_TEXTURE2D_DESC::default(), None);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let pixels = unsafe {
+            let texture: ID3D11Texture2D = sprite.text.GetSurface()?.cast()?;
+            texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            self.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = created(copy)?;
+            let context = self.device.GetImmediateContext()?;
+            context.CopyResource(&copy, &texture);
+            context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            // SAFETY: Windows mapped this many bytes, and they are copied before being unmapped.
+            let bytes = (mapped.RowPitch * desc.Height) as usize;
+            let pixels = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), bytes).to_vec();
+            context.Unmap(&copy, 0);
+            pixels
+        };
+        let inked = |x: usize, y: usize| pixels[y * mapped.RowPitch as usize + 4 * x + 3] > 127;
+        let (width, height) = (desc.Width as usize, desc.Height as usize);
+        let rows = 0..height;
+        let area = rows
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|(x, y)| inked(*x, *y))
+            .count();
+        // One in the middle of every square this large.
+        let step = (area as f32 / most as f32).sqrt().max(1.0);
+        let places = |length: usize| {
+            (0..(length as f32 / step) as usize).map(move |i| (i as f32 + 0.5) * step)
+        };
+        Ok(places(width)
+            .flat_map(|x| places(height).map(move |y| [x, y]))
+            .filter(|[x, y]| inked(*x as usize, *y as usize))
+            .map(|[x, y]| [x - width as f32 / 2.0, y - height as f32 / 2.0])
+            .collect())
+    }
+
     /// Lets shaders read a copy of a bitmap that comes with smaller versions of itself. They keep
     /// words smooth when they are blurred or drawn small.
     fn smooth_view_of(&self, bitmap: &ID2D1Bitmap1) -> Result<ID3D11ShaderResourceView> {

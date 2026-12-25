@@ -10,7 +10,7 @@ use windows::{
 };
 
 use super::{
-    gpu::{Gpu, compile, created},
+    gpu::{Gpu, compile, created, over_blend},
     ink::{Canvas, Rgb, Sprite},
 };
 
@@ -98,21 +98,6 @@ impl Stage {
             input(s!("PART"), DXGI_FORMAT_R32G32_FLOAT),
             input(s!("SHAPE"), DXGI_FORMAT_R32G32B32_FLOAT),
         ];
-        // Colors are premultiplied, as Windows expects them.
-        let over = D3D11_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D11_BLEND_ONE,
-            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D11_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D11_BLEND_ONE,
-            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOpAlpha: D3D11_BLEND_OP_ADD,
-            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        let blend_desc = D3D11_BLEND_DESC {
-            RenderTarget: [over; 8],
-            ..Default::default()
-        };
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             MaxLOD: f32::MAX,
@@ -122,12 +107,11 @@ impl Stage {
             ..Default::default()
         };
         let (mut vertex, mut pixel, mut inputs) = (None, None, None);
-        let (mut blend, mut sampler) = (None, None);
+        let mut sampler = None;
         unsafe {
             device.CreateVertexShader(&vertex_code, None, Some(&mut vertex))?;
             device.CreatePixelShader(&pixel_code, None, Some(&mut pixel))?;
             device.CreateInputLayout(&inputs_desc, &vertex_code, Some(&mut inputs))?;
-            device.CreateBlendState(&blend_desc, Some(&mut blend))?;
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
         }
         Ok(Self {
@@ -135,7 +119,7 @@ impl Stage {
             pixel: created(pixel)?,
             inputs: created(inputs)?,
             indices: index_buffer(gpu)?,
-            blend: created(blend)?,
+            blend: over_blend(gpu)?,
             sampler: created(sampler)?,
             queue: RefCell::default(),
         })
@@ -217,6 +201,19 @@ impl Stage {
         alpha: f32,
         place: impl Fn([f32; 2]) -> [f32; 2],
     ) {
+        self.rounded(half, 0.0, softness, rgb, alpha, place);
+    }
+
+    /// The same with round corners.
+    pub fn rounded(
+        &self,
+        half: [f32; 2],
+        radius: f32,
+        softness: f32,
+        rgb: Rgb,
+        alpha: f32,
+        place: impl Fn([f32; 2]) -> [f32; 2],
+    ) {
         // Room for the soft edge, which is never sharper than a pixel or two.
         let outer = half.map(|h| h + softness / 2.0 + 2.0);
         let color = Tone::new(rgb, alpha).premultiplied();
@@ -229,7 +226,7 @@ impl Stage {
                 position: place(from_middle),
                 at: from_middle,
                 color,
-                part: [0.0; 2],
+                part: [radius, 0.0],
                 shape: [half[0], half[1], softness],
             }
         });

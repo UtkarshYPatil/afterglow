@@ -18,6 +18,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - **Native overlay.** Edge glow and lyrics are drawn in Rust with Direct3D and Direct2D, in one click-through window per monitor. No browser engine runs during normal use.
 - **Lyrics from [LRCLIB](https://lrclib.net).** Each new song's title, artist, album and length are sent there once; the answer is saved on this PC. Many songs have word timing; for the rest, word times are estimated from line timing.
 - **Styles draw from the song position alone** (`overlay/lyrics/`), so seeking or changing the delay can't leave an animation out of step. A new style is one file plus an entry in `Style` and the tray menu.
+- **Dots move themselves.** Record and Magnetic Rose are thousands of dots (`dots.rs`, shapes in `shapes.rs`). Each dot only knows where it lives, which word it joins and when; the graphics card works out the rest from the song position.
 - **Two ways to draw words.** `ink.rs` (Direct2D) draws flat text and shapes. `stage.rs` draws words as bendable grids on the graphics card, for styles that turn them in 3D or look through a lens. Direct2D still draws each word once, into the picture that both use.
 - **Verci-like motion.** The big-word styles follow what Verci's styles look like from the outside; the code and drawings are our own. `stack.rs` holds the shared timing: a word appears 0.1 s early, lands in about 0.12 s, and the one before it dims at once.
 - **Pictures that grow.** `scene.rs` has what Constellation, Branches and Web share: which lines belong to one picture, and words that shrink to a memory once they are sung. Their thin lines are drawn with Direct2D, below the words.
@@ -52,6 +53,6 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - [x] 4c: word drawing on the graphics card, Ship (replaces Kinetic) and Fisheye styles
 - [x] 4d: word icons, Visual, Fisheye Visual, Butter, Slot Machine and Silk styles
 - [x] 4e: Wall and Constellation redone, Branches, Web, Codestyle (replaces Typewriter) and Codestyle Visual
-- [ ] 4f: Native Design, Record and Magnetic Rose styles
+- [x] 4f: Native Design, Record and Magnetic Rose styles
 - [ ] 5a: settings, monitor picker, idle optimizations
 - [ ] 5b: Now Playing card and cover styles

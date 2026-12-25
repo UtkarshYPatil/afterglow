@@ -24,7 +24,7 @@ const MODES: [(Mode, &str); 4] = [
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const STYLES: [(Style, &str); 14] = [
+const STYLES: [(Style, &str); 17] = [
     (Style::Ship, "Ship"),
     (Style::Fisheye, "Fisheye"),
     (Style::Visual, "Visual"),
@@ -38,6 +38,9 @@ const STYLES: [(Style, &str); 14] = [
     (Style::Constellation, "Constellation"),
     (Style::Branches, "Branches"),
     (Style::Web, "Web"),
+    (Style::NativeDesign, "Native design"),
+    (Style::Record, "Record"),
+    (Style::MagneticRose, "Magnetic rose"),
     (Style::Glass, "Minimal glass"),
 ];
 

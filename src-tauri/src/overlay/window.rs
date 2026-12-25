@@ -10,7 +10,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
             GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
@@ -72,6 +72,18 @@ impl Monitor {
     pub fn is_primary(&self) -> bool {
         (self.bounds.left, self.bounds.top) == (0, 0)
     }
+}
+
+/// Where the mouse is, in pixels from the top left of the main monitor.
+pub fn pointer() -> [f32; 2] {
+    // Pictures from tests must not depend on where the mouse happens to be.
+    if cfg!(test) {
+        return [-1e4; 2];
+    }
+    let mut point = POINT::default();
+    // Fails on the lock screen. Then nothing is shown anyway.
+    let _ = unsafe { GetCursorPos(&mut point) };
+    [point.x as f32, point.y as f32]
 }
 
 pub fn monitors() -> Vec<Monitor> {

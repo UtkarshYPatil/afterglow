@@ -17,7 +17,7 @@ const CELL: [u32; 2] = [330, 206];
 const BLUE: [f32; 3] = [28.0, 80.0, 125.0];
 const COLORS: [Color; 2] = [[0.05, 0.25, 0.75], [0.8, 0.1, 0.3]];
 
-const STYLES: [Style; 14] = [
+const STYLES: [Style; 17] = [
     Style::Ship,
     Style::Fisheye,
     Style::Visual,
@@ -31,6 +31,9 @@ const STYLES: [Style; 14] = [
     Style::Constellation,
     Style::Branches,
     Style::Web,
+    Style::NativeDesign,
+    Style::Record,
+    Style::MagneticRose,
     Style::Glass,
 ];
 
@@ -161,11 +164,17 @@ fn times_every_style() {
         };
         // The first time around, words still have to be prepared.
         (80..200).for_each(|t| show(t as f32 / 100.0));
-        let start = std::time::Instant::now();
         let frames = 600;
-        (0..frames).for_each(|i| show(1.0 + 5.5 * i as f32 / frames as f32));
-        let took = start.elapsed().as_secs_f32() * 1000.0 / frames as f32;
-        println!("{style:?}: {took:.3} ms a frame");
+        let took: Vec<f32> = (0..frames)
+            .map(|i| {
+                let start = std::time::Instant::now();
+                show(1.0 + 5.5 * i as f32 / frames as f32);
+                start.elapsed().as_secs_f32() * 1000.0
+            })
+            .collect();
+        let mean = took.iter().sum::<f32>() / frames as f32;
+        let most = took.iter().copied().fold(0.0, f32::max);
+        println!("{style:?}: {mean:.3} ms a frame, {most:.1} ms at most");
     }
 }
 

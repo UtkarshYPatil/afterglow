@@ -5,6 +5,7 @@
 
 mod block;
 mod branches;
+mod bubbles;
 mod butter;
 mod codestyle;
 mod constellation;
@@ -12,10 +13,12 @@ mod fisheye;
 mod glass;
 mod icons;
 mod letters;
+mod magnet;
 #[cfg(test)]
 mod preview;
 mod rows;
 mod scene;
+mod shapes;
 mod ship;
 mod silk;
 mod slot;
@@ -34,6 +37,7 @@ use windows::core::Result;
 
 use super::{
     Tools, approach,
+    dots::Dots,
     gpu::Surface,
     ink::{Canvas, Font, Ink, Pose, Rgb, Sprite, WHITE},
     stage::{self, Stage},
@@ -94,6 +98,12 @@ pub enum Style {
     Web,
     /// The whole song as a rising wall of capitals.
     Wall,
+    /// A chat, one bubble for each line.
+    NativeDesign,
+    /// A record made of dots that fly into the words.
+    Record,
+    /// The same with a rose.
+    MagneticRose,
 }
 
 /// What to show right now.
@@ -128,6 +138,8 @@ struct Frame<'a> {
     ink: &'a Ink,
     /// Whatever is drawn here comes out on top of the ink.
     stage: &'a Stage,
+    /// Whatever is drawn here comes out between the two.
+    dots: &'a Dots,
     size: [f32; 2],
     /// Display scaling, 1.0 for 100%.
     scale: f32,
@@ -224,6 +236,10 @@ trait Look {
     fn second_font(&self, _last: bool) -> Option<&Font> {
         None
     }
+    /// How many dots to make each word of, at most about.
+    fn dots_per_word(&self) -> usize {
+        0
+    }
     /// How a word is written, such as in capitals.
     fn written(&self, word: &str) -> String {
         word.into()
@@ -307,7 +323,12 @@ impl LyricsLayer {
     }
 
     fn switch_to(&mut self, ink: &Ink, style: Style, song: Song) -> Result<()> {
-        if self.look.as_ref().is_none_or(|(s, _)| *s != style) {
+        let same_song = self
+            .song
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.lyrics, &song.lyrics));
+        // Anew for every song, as styles may remember things about its lines.
+        if !same_song || self.look.as_ref().is_none_or(|(s, _)| *s != style) {
             let height = self.canvas.surface.size[1] as f32;
             let stack_scale = self.scale.min(height / STACK_HEIGHT);
             let look: Box<dyn Look> = match style {
@@ -329,15 +350,17 @@ impl LyricsLayer {
                     Box::new(constellation::Constellation::new(ink, stack_scale)?)
                 }
                 Style::Wall => Box::new(wall::Wall::new(ink, stack_scale)?),
+                Style::NativeDesign => Box::new(bubbles::Bubbles::new(ink, stack_scale)?),
+                Style::Record => Box::new(magnet::Magnet::new(
+                    ink,
+                    stack_scale,
+                    magnet::Shape::Record,
+                )?),
+                Style::MagneticRose => {
+                    Box::new(magnet::Magnet::new(ink, stack_scale, magnet::Shape::Rose)?)
+                }
             };
             self.look = Some((style, look));
-            self.blocks.clear();
-        }
-        if self
-            .song
-            .as_ref()
-            .is_none_or(|s| !Arc::ptr_eq(&s.lyrics, &song.lyrics))
-        {
             self.blocks.clear();
         }
         self.song = Some(song);
@@ -351,7 +374,9 @@ impl LyricsLayer {
     }
 
     fn paint(&mut self, tools: &Tools, colors: [Color; 2]) -> Result<()> {
-        let Tools { ink, stage, .. } = tools;
+        let Tools {
+            ink, stage, dots, ..
+        } = tools;
         let (origin, size) = match &self.look {
             Some((_, look)) if look.fills_screen() => ([0.0; 2], self.canvas.surface.size),
             _ => self.strip,
@@ -363,6 +388,7 @@ impl LyricsLayer {
                 look.draw(&Frame {
                     ink,
                     stage,
+                    dots,
                     size,
                     scale: self.scale,
                     time: song.time,
@@ -375,6 +401,7 @@ impl LyricsLayer {
             }
         };
         ink.paint(&self.canvas, origin, draw)?;
+        dots.paint(&tools.gpu, &self.canvas);
         stage.paint(&tools.gpu, &self.canvas)?;
         self.blank = self.visits.is_empty();
         Ok(())

@@ -1,5 +1,6 @@
 //! The overlay: decides when the glow shows and animates it on its own thread.
 
+mod dots;
 mod glow;
 mod gpu;
 mod ink;
@@ -31,6 +32,7 @@ use crate::{
     media,
     palette::{self, Color},
 };
+use dots::Dots;
 use glow::{Glow, Look, Shader};
 use gpu::{Gpu, Layers};
 use ink::Ink;
@@ -242,6 +244,7 @@ struct Tools {
     shader: Shader,
     ink: Ink,
     stage: Stage,
+    dots: Dots,
 }
 
 impl Tools {
@@ -251,6 +254,7 @@ impl Tools {
             shader: Shader::new(&gpu)?,
             ink: Ink::new(&gpu)?,
             stage: Stage::new(&gpu)?,
+            dots: Dots::new(&gpu)?,
             gpu,
         })
     }

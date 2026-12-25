@@ -39,6 +39,9 @@ pub struct Placed {
     pub icon: Option<Sprite>,
     /// The same word in the style's second font, if it has one.
     pub second: Option<Sprite>,
+    /// Places in the word's letters, from its middle and from left to right, if the style makes
+    /// words of dots.
+    pub dots: Vec<[f32; 2]>,
     /// As the style writes it.
     pub text: String,
     /// When it is sung.
@@ -94,6 +97,13 @@ impl Block {
                 font.map(|font| ink.sprite(text, font)).transpose()
             })
             .collect::<Result<Vec<_>>>()?;
+        let dots = sprites
+            .iter()
+            .map(|sprite| match look.dots_per_word() {
+                0 => Ok(Vec::new()),
+                most => ink.dots(sprite, most),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut icons_left = MAX_ICONS;
         let icons = words
             .iter()
@@ -131,18 +141,19 @@ impl Block {
         let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * layout.row_gap;
         let words = sprites
             .into_iter()
-            .zip(icons.into_iter().zip(seconds))
+            .zip(icons.into_iter().zip(seconds).zip(dots))
             .zip(positions.into_iter().zip(indents))
             .zip(words.iter().zip(texts))
             // Whole pixels keep text crisp while it rests.
             .map(
-                |(((sprite, (icon, second)), ((x, row), indent)), (word, text))| Placed {
+                |(((sprite, ((icon, second), dots)), ((x, row), indent)), (word, text))| Placed {
                     sprite,
                     x: (x + indent).round(),
                     y: (row as f32 * row_height).round(),
                     row,
                     icon,
                     second,
+                    dots,
                     text,
                     start: word.start,
                     end: word.end,

@@ -111,6 +111,27 @@ fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
     .to_vec()
 }
 
+/// Draws colors over what is there. They are premultiplied, as Windows expects them.
+pub fn over_blend(gpu: &Gpu) -> Result<ID3D11BlendState> {
+    let over = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_ONE,
+        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE,
+        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let desc = D3D11_BLEND_DESC {
+        RenderTarget: [over; 8],
+        ..Default::default()
+    };
+    let mut blend = None;
+    unsafe { gpu.device.CreateBlendState(&desc, Some(&mut blend))? };
+    created(blend)
+}
+
 /// Everything shown in one window.
 pub struct Layers {
     root: IDCompositionVisual,

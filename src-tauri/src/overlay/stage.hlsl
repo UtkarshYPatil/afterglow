@@ -8,7 +8,8 @@ struct Corner // Must match `Corner` in stage.rs.
     float2 position : POSITION; // -1 to 1 across the screen
     float2 at : AT;             // in the picture, or pixels from the middle of a box
     float4 color : COLOR;       // premultiplied
-    float2 part : PART;         // left and right end of the part of the picture that counts
+    float2 part : PART;         // left and right end of the part of the picture that counts,
+                                // or for boxes how round their corners are
     float3 shape : SHAPE;       // half the size of a box and how soft its edges are, or for
                                 // pictures 0 and how far they are blurred across and down
 };
@@ -62,6 +63,16 @@ float4 ps(Pixel pixel) : SV_Target
 {
     float2 soft = max(fwidth(pixel.at), pixel.shape.z);
     float2 inside = smoothstep(0, 1, 0.5 + (pixel.shape.xy - abs(pixel.at)) / soft);
-    float covered = pixel.shape.x > 0 ? inside.x * inside.y : ink(pixel.at, pixel.shape.yz, pixel.part);
+    float covered;
+    if (pixel.shape.x <= 0)
+        covered = ink(pixel.at, pixel.shape.yz, pixel.part);
+    else if (pixel.part.x <= 0)
+        covered = inside.x * inside.y;
+    else
+    {
+        float2 beyond = abs(pixel.at) - pixel.shape.xy + pixel.part.x;
+        float distance = length(max(beyond, 0)) + min(max(beyond.x, beyond.y), 0) - pixel.part.x;
+        covered = smoothstep(0, 1, 0.5 - distance / max(soft.x, soft.y));
+    }
     return pixel.color * covered;
 }
