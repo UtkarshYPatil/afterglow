@@ -10,7 +10,7 @@ use windows::{
     },
     core::{BOOL, HSTRING, Interface, Result, w},
 };
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
 use super::gpu::{Gpu, Surface, created};
 
@@ -26,6 +26,8 @@ const SHADOW_BLUR: f32 = 0.07;
 const SHADOW_PASSES: usize = 3;
 /// Larger than any screen; graphics cards accept no more than 16384.
 const MAX_SPRITE_SIZE: u32 = 8192;
+/// Distance of the viewer from a tilted sheet, relative to its width. Closer looks more dramatic.
+const VIEWING_DISTANCE: f32 = 0.95;
 /// Wide enough that single words never wrap.
 const UNLIMITED: f32 = 100_000.0;
 
@@ -40,6 +42,9 @@ pub struct Canvas {
     pub surface: Surface,
     target: ID2D1Bitmap1,
 }
+
+/// An intermediate drawing that is shown tilted.
+pub struct Sheet(ID2D1Bitmap1);
 
 pub struct Font {
     format: IDWriteTextFormat,
@@ -204,6 +209,40 @@ impl Ink {
         }
     }
 
+    /// A sheet to draw on before showing it tilted on a canvas of this size.
+    pub fn sheet(&self, size: [u32; 2]) -> Result<Sheet> {
+        let size = D2D_SIZE_U {
+            width: size[0],
+            height: size[1],
+        };
+        let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
+        Ok(Sheet(unsafe {
+            self.context.CreateBitmap(size, None, 0, &properties)?
+        }))
+    }
+
+    /// Like `paint`, but turns the drawing around its vertical axis by some degrees.
+    pub fn paint_tilted(
+        &self,
+        canvas: &Canvas,
+        sheet: &Sheet,
+        degrees: f32,
+        draw: impl FnOnce(),
+    ) -> Result<()> {
+        self.paint_on(&sheet.0, draw)?;
+        let [width, height] = canvas.surface.size.map(|v| v as f32);
+        let (x, y) = (width / 2.0, height / 2.0);
+        let view = Matrix4x4::translation(-x, -y, 0.0)
+            * Matrix4x4::rotation_y(degrees)
+            * Matrix4x4::perspective_projection(width * VIEWING_DISTANCE)
+            * Matrix4x4::translation(x, y, 0.0);
+        self.paint_on(&canvas.target, || unsafe {
+            let smooth = D2D1_INTERPOLATION_MODE_ANISOTROPIC;
+            self.context
+                .DrawBitmap(&sheet.0, None, 1.0, smooth, None, Some(&view));
+        })
+    }
+
     /// Clears the canvas and draws on it. Present its surface afterwards.
     pub fn paint(&self, canvas: &Canvas, draw: impl FnOnce()) -> Result<()> {
         self.paint_on(&canvas.target, draw)
@@ -257,6 +296,29 @@ impl Ink {
                 .FillOpacityMask(&sprite.text, &self.brush, Some(&area.1), Some(&area.0));
             self.context
                 .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn dot(&self, [x, y]: [f32; 2], radius: f32, rgb: Rgb, alpha: f32) {
+        let point = Vector2 { X: x, Y: y };
+        unsafe {
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.brush.SetColor(&color(rgb, alpha));
+            let dot = D2D1_ELLIPSE {
+                point,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.context.FillEllipse(&dot, &self.brush);
+        }
+    }
+
+    pub fn line(&self, from: [f32; 2], to: [f32; 2], width: f32, rgb: Rgb, alpha: f32) {
+        let [from, to] = [from, to].map(|[x, y]| Vector2 { X: x, Y: y });
+        unsafe {
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.brush.SetColor(&color(rgb, alpha));
+            self.context.DrawLine(from, to, &self.brush, width, None);
         }
     }
 

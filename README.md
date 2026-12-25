@@ -22,6 +22,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - **WebView2 on demand.** Settings and the Now Playing card load when opened and unload when closed.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
 - **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::draw` waits for exactly the surfaces it is about to draw.
+- **Pacing.** Laptops with variable refresh composite unevenly (6 to 16 ms measured on a 165 Hz one). Lyrics draw on every tick and animate by time, so positions stay right. A longer frame queue only added frames that were never shown.
 - **Idle means idle.** Paused, locked, display asleep or glow off: no audio capture, no rendering.
 
 ## Player quirks (seen live)
@@ -43,6 +44,6 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored   # also asks the r
 - [x] 2: click-through overlay, edge glow, album colors
 - [x] 3: beat detection from system audio
 - [x] 4a: LRCLIB lyrics, sync nudge, Kinetic, Typewriter and Minimal Glass styles
-- [ ] 4b: Constellation and Floating Wall styles
+- [x] 4b: Constellation and Floating Wall styles
 - [ ] 5a: settings, monitor picker, idle optimizations
 - [ ] 5b: Now Playing card and cover styles

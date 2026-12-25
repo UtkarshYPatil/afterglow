@@ -24,10 +24,12 @@ const MODES: [(Mode, &str); 4] = [
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const STYLES: [(Style, &str); 3] = [
+const STYLES: [(Style, &str); 5] = [
     (Style::Kinetic, "Kinetic"),
     (Style::Typewriter, "Typewriter"),
     (Style::Glass, "Minimal glass"),
+    (Style::Constellation, "Constellation"),
+    (Style::Wall, "Floating wall"),
 ];
 
 /// What a menu entry does.

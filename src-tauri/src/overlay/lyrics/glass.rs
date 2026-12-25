@@ -5,7 +5,7 @@ use windows::{
     core::Result,
 };
 
-use super::{CROSSFADE, Font, Frame, Ink, Look, ease_out, mix, progress, smooth};
+use super::{CROSSFADE, Font, Frame, Ink, Layout, Look, ease_out, mix, progress, smooth};
 use crate::overlay::ink::{Rgb, WHITE};
 
 const FONT_SIZE: f32 = 34.0;
@@ -35,7 +35,7 @@ impl Glass {
             return;
         };
         let mut size = [block.width, block.height];
-        let mut alpha = frame.level * visit.staying();
+        let alpha = frame.presence();
         if let [previous, _] = frame.visits
             && let Some(previous) = frame.blocks.get(&previous.line)
         {
@@ -45,9 +45,6 @@ impl Glass {
                 previous.width + (size[0] - previous.width) * share,
                 previous.height + (size[1] - previous.height) * share,
             ];
-        }
-        if frame.visits.len() == 1 {
-            alpha *= visit.entering();
         }
         let em = self.font.size;
         let [width, height] = [size[0] + 1.8 * em, size[1] + 0.9 * em];
@@ -85,8 +82,11 @@ impl Look for Glass {
         &self.font
     }
 
-    fn max_width(&self) -> f32 {
-        0.66
+    fn layout(&self) -> Layout {
+        Layout {
+            max_width: 0.66,
+            ..Layout::default()
+        }
     }
 
     fn draw(&self, frame: &Frame) {

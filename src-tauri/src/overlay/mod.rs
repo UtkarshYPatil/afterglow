@@ -45,8 +45,9 @@ const FRONT_RECHECK: Duration = Duration::from_millis(60);
 /// Longest animation step, so waking from sleep doesn't jump.
 const MAX_STEP: f32 = 0.1;
 const GLOW_FPS: u32 = 60;
-/// Moving text needs more frames to look smooth than a soft glow does.
-const LYRICS_FPS: u32 = 80;
+/// Moving text needs more frames than a soft glow. High enough to use every refresh up to 165 Hz:
+/// laptops with variable refresh tick unevenly, and skipping ticks there doubles the longest gaps.
+const LYRICS_FPS: u32 = 120;
 
 /// Seconds to cover about two thirds of a fade.
 const FADE_TIME: f32 = 0.25;
@@ -530,7 +531,7 @@ mod tests {
     fn spaces_frames_evenly_near_the_wanted_rate() {
         let vsyncs = |fps: u32| [60, 75, 120, 144, 165, 240].map(|hz| vsyncs_per_frame(hz, fps));
         assert_eq!(vsyncs(GLOW_FPS), [1, 1, 2, 2, 3, 4]);
-        assert_eq!(vsyncs(LYRICS_FPS), [1, 1, 2, 2, 2, 3]);
+        assert_eq!(vsyncs(LYRICS_FPS), [1, 1, 1, 1, 1, 2]);
         // 0 and 1 mean "hardware default" in Windows.
         assert_eq!([0, 1].map(|hz| vsyncs_per_frame(hz, GLOW_FPS)), [1, 1]);
     }

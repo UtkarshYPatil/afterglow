@@ -3,9 +3,11 @@
 //! Styles draw purely from the song position, so seeking, pausing or adjusting the timing
 //! can never leave an animation out of step.
 
+mod constellation;
 mod glass;
 mod kinetic;
 mod typewriter;
+mod wall;
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -18,16 +20,15 @@ use windows::core::Result;
 use super::{
     approach,
     gpu::{Gpu, Layers, Surface},
-    ink::{Canvas, Font, Ink, Pose, Rgb, Sprite},
+    ink::{Canvas, Font, Ink, Pose, Rgb, Sheet, Sprite, WHITE},
 };
 use crate::{
     lyrics::{Line, Lyrics, Word, is_unspaced},
     palette::Color,
 };
 
-/// A line appears this long before it is sung, and stays this long after, in seconds.
+/// A line appears this long before it is sung, in seconds.
 const LEAD: f32 = 0.35;
-const LINGER: f32 = 1.2;
 /// Lines overlap for this long as one replaces the other.
 const CROSSFADE: f32 = 0.25;
 /// Fading the lyrics as a whole, for pausing or switching style.
@@ -38,9 +39,13 @@ const INVISIBLE: f32 = 0.01;
 const WIDTH_SHARE: f32 = 0.88;
 const HEIGHT_SHARE: f32 = 0.42;
 const BOTTOM_GAP_SHARE: f32 = 0.07;
-const ROW_SPACING: f32 = 1.02;
 /// Moves album colors toward white, so text stays readable.
 const ACCENT_LIGHTENING: f32 = 0.18;
+
+/// How small words are before they are sung.
+const WAITING_SCALE: f32 = 0.96;
+/// How long a sung word takes to turn from the album's color to white.
+const COOL_TIME: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +56,10 @@ pub enum Style {
     Typewriter,
     /// One quiet line on a translucent panel.
     Glass,
+    /// Words hang from stars, joined up as they are sung.
+    Constellation,
+    /// The whole song on a tilted wall that rises line by line.
+    Wall,
 }
 
 /// What to show right now.
@@ -95,16 +104,57 @@ struct Frame<'a> {
     visits: &'a [Visit],
 }
 
+impl Frame<'_> {
+    /// Opacity of whatever stays put while one line replaces another.
+    fn presence(&self) -> f32 {
+        self.level * presence(self.visits)
+    }
+}
+
+/// Stays at 1 through a normal line change, and follows the lines out and in around a pause.
+fn presence(visits: &[Visit]) -> f32 {
+    // As one line leaves, the other arrives at least as fast, so together they stay above 1.
+    visits
+        .iter()
+        .map(|v| v.entering() * v.staying())
+        .sum::<f32>()
+        .min(1.0)
+}
+
+/// How a style wants its lines arranged. Lengths are relative.
+struct Layout {
+    /// Share of the area's width that a line may fill before it wraps.
+    max_width: f32,
+    centered: bool,
+    word_gap: f32,
+    row_gap: f32,
+    /// How many earlier and later lines the style draws, too.
+    earlier: usize,
+    later: usize,
+    /// How long a line stays after it is sung, in seconds.
+    linger: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            max_width: 0.8,
+            centered: true,
+            word_gap: 1.0,
+            row_gap: 1.02,
+            earlier: 0,
+            later: 0,
+            linger: 1.2,
+        }
+    }
+}
+
 trait Look {
     fn font(&self) -> &Font;
-    /// Share of the area's width that a line may fill before it wraps.
-    fn max_width(&self) -> f32;
-    fn centered(&self) -> bool {
-        true
-    }
-    /// How many earlier lines the style also draws.
-    fn history(&self) -> usize {
-        0
+    fn layout(&self) -> Layout;
+    /// Shows the drawing turned around its vertical axis by this many degrees.
+    fn tilt(&self, _time: f32) -> Option<f32> {
+        None
     }
     fn draw(&self, frame: &Frame);
 }
@@ -114,6 +164,8 @@ pub struct LyricsLayer {
     canvas: Canvas,
     scale: f32,
     look: Option<(Style, Box<dyn Look>)>,
+    /// Kept while a tilted style is in use.
+    sheet: Option<Sheet>,
     song: Option<Song>,
     blocks: BTreeMap<usize, Block>,
     visits: Vec<Visit>,
@@ -137,6 +189,7 @@ impl LyricsLayer {
             canvas: ink.canvas(layers.add(gpu, offset, size)?)?,
             scale,
             look: None,
+            sheet: None,
             song: None,
             blocks: BTreeMap::new(),
             visits: Vec::new(),
@@ -170,8 +223,10 @@ impl LyricsLayer {
         } else if unchanged {
             self.song = wanted.map(|(_, song)| song);
         }
-        self.visits = match &self.song {
-            Some(song) if self.level > 0.0 => visits(&song.lyrics.lines, song.time),
+        self.visits = match (&self.song, &self.look) {
+            (Some(song), Some((_, look))) if self.level > 0.0 => {
+                visits(&song.lyrics.lines, song.time, look.layout().linger)
+            }
             _ => Vec::new(),
         };
         Ok(!self.visits.is_empty() || !self.blank)
@@ -183,7 +238,12 @@ impl LyricsLayer {
                 Style::Kinetic => Box::new(kinetic::Kinetic::new(ink, self.scale)?),
                 Style::Typewriter => Box::new(typewriter::Typewriter::new(ink, self.scale)?),
                 Style::Glass => Box::new(glass::Glass::new(ink, self.scale)?),
+                Style::Constellation => {
+                    Box::new(constellation::Constellation::new(ink, self.scale)?)
+                }
+                Style::Wall => Box::new(wall::Wall::new(ink, self.scale)?),
             };
+            self.sheet = None;
             self.look = Some((style, look));
             self.blocks.clear();
         }
@@ -202,7 +262,14 @@ impl LyricsLayer {
     pub fn draw(&mut self, ink: &Ink, colors: [Color; 2], vsyncs_per_frame: u32) -> Result<()> {
         let size = self.canvas.surface.size.map(|v| v as f32);
         self.prepare_lines(ink, size[0])?;
-        ink.paint(&self.canvas, || {
+        let tilt = match (&self.look, &self.song) {
+            (Some((_, look)), Some(song)) => look.tilt(song.time),
+            _ => None,
+        };
+        if tilt.is_some() && self.sheet.is_none() {
+            self.sheet = Some(ink.sheet(self.canvas.surface.size)?);
+        }
+        let draw = || {
             if let (Some((_, look)), Some(song)) = (&self.look, &self.song) {
                 look.draw(&Frame {
                     ink,
@@ -216,7 +283,11 @@ impl LyricsLayer {
                     visits: &self.visits,
                 });
             }
-        })?;
+        };
+        match (tilt, &self.sheet) {
+            (Some(degrees), Some(sheet)) => ink.paint_tilted(&self.canvas, sheet, degrees, draw)?,
+            _ => ink.paint(&self.canvas, draw)?,
+        }
         self.blank = self.visits.is_empty();
         self.canvas.surface.present(vsyncs_per_frame)
     }
@@ -229,20 +300,14 @@ impl LyricsLayer {
         let (Some(first), Some(last)) = (self.visits.first(), self.visits.last()) else {
             return Ok(());
         };
-        let end = (last.line + 2).min(song.lyrics.lines.len());
-        let needed = first.line.saturating_sub(look.history())..end;
+        let layout = look.layout();
+        let end = (last.line + 2 + layout.later).min(song.lyrics.lines.len());
+        let needed = first.line.saturating_sub(layout.earlier)..end;
         self.blocks.retain(|line, _| needed.contains(line));
         for i in needed {
             if let Entry::Vacant(slot) = self.blocks.entry(i) {
                 let words = &song.lyrics.lines[i].words;
-                let block = Block::new(
-                    ink,
-                    look.font(),
-                    words,
-                    width * look.max_width(),
-                    look.centered(),
-                )?;
-                slot.insert(block);
+                slot.insert(Block::new(ink, look.font(), &layout, words, width)?);
             }
         }
         Ok(())
@@ -262,7 +327,7 @@ impl LyricsLayer {
 }
 
 /// The current line and the one it is replacing, oldest first.
-fn visits(lines: &[Line], time: f32) -> Vec<Visit> {
+fn visits(lines: &[Line], time: f32, linger: f32) -> Vec<Visit> {
     // Never before the previous line starts, or fast lines would pile up.
     let appears = |i: usize| {
         let earliest = if i == 0 {
@@ -280,7 +345,7 @@ fn visits(lines: &[Line], time: f32) -> Vec<Visit> {
             } else {
                 f32::INFINITY
             };
-            let gone = (lines[line].end + LINGER).min(replaced + CROSSFADE);
+            let gone = (lines[line].end + linger).min(replaced + CROSSFADE);
             (time < gone).then(|| Visit {
                 line,
                 age: time - appears(line),
@@ -315,14 +380,20 @@ impl Placed {
 }
 
 impl Block {
-    fn new(ink: &Ink, font: &Font, words: &[Word], max_width: f32, centered: bool) -> Result<Self> {
+    fn new(ink: &Ink, font: &Font, layout: &Layout, words: &[Word], width: f32) -> Result<Self> {
         let sprites = words
             .iter()
             .map(|w| ink.sprite(&w.text, font))
             .collect::<Result<Vec<_>>>()?;
         let widths: Vec<f32> = sprites.iter().map(|s| s.width).collect();
-        let (positions, width, rows) = arrange(words, &widths, font.space, max_width, centered);
-        let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * ROW_SPACING;
+        let (positions, width, rows) = arrange(
+            words,
+            &widths,
+            font.space * layout.word_gap,
+            width * layout.max_width,
+            layout.centered,
+        );
+        let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * layout.row_gap;
         let words = sprites
             .into_iter()
             .zip(positions)
@@ -406,6 +477,25 @@ fn progress(word: &Word, time: f32) -> f32 {
     }
 }
 
+/// Size and upward hop of a word, `since` seconds after it is sung: a springy overshoot.
+fn pop(since: f32) -> (f32, f32) {
+    if since <= 0.0 {
+        return (WAITING_SCALE, 0.0);
+    }
+    let spring = 1.0 - (-13.0 * since).exp() * (17.0 * since).cos();
+    let hop = (-9.0 * since).exp() * (17.0 * since).sin().max(0.0);
+    (
+        WAITING_SCALE + (1.0 - WAITING_SCALE) * spring + 0.1 * hop,
+        0.14 * hop,
+    )
+}
+
+/// Lights up in the album's color while a word is sung, then cools to white.
+fn sung_color(word: &Word, time: f32, accent: Rgb) -> Rgb {
+    let warm = smooth((time - word.start) / 0.06) * (1.0 - smooth((time - word.end) / COOL_TIME));
+    mix(WHITE, accent, warm)
+}
+
 /// Album colors arrive as linear light; the screen wants them gamma-encoded.
 fn accent(color: Color) -> Rgb {
     mix(
@@ -452,7 +542,7 @@ mod tests {
     }
 
     fn shown(lines: &[Line], time: f32) -> Vec<usize> {
-        visits(lines, time).iter().map(|v| v.line).collect()
+        visits(lines, time, 1.2).iter().map(|v| v.line).collect()
     }
 
     #[test]
@@ -482,6 +572,33 @@ mod tests {
     }
 
     #[test]
+    fn whatever_stays_put_never_flashes_between_lines() {
+        // From lines that touch, to pauses just shorter and longer than a line lingers.
+        for pause in 0..30 {
+            let next = 12.0 + pause as f32 / 10.0;
+            let lines = [line(10.0, 12.0), line(next, next + 2.0)];
+            let levels: Vec<f32> = (900..1500)
+                .map(|t| presence(&visits(&lines, t as f32 / 100.0, 1.2)))
+                .collect();
+            let jump = levels
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                jump < 0.15,
+                "jumps by {jump} with a pause of {pause} tenths"
+            );
+            if pause < 10 {
+                let during = &levels[150..300];
+                assert!(
+                    during.iter().all(|level| *level > 0.999),
+                    "dips as lines change"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn wraps_and_centers_rows_but_keeps_syllables_together() {
         let mut words = vec![
             word("aa", 0.0, 1.0),
@@ -504,6 +621,17 @@ mod tests {
         let words = [word("שלום", 0.0, 1.0), word("עולם", 1.0, 2.0)];
         let (placed, ..) = arrange(&words, &[40.0, 30.0], 10.0, 500.0, true);
         assert_eq!(placed, [(40.0, 0), (0.0, 0)]);
+    }
+
+    #[test]
+    fn words_overshoot_then_settle_at_full_size() {
+        assert_eq!(pop(-1.0), (WAITING_SCALE, 0.0));
+        let peak = (0..60)
+            .map(|ms10| pop(ms10 as f32 / 100.0).0)
+            .fold(0.0, f32::max);
+        assert!((1.03..1.12).contains(&peak), "{peak}");
+        let (scale, hop) = pop(1.5);
+        assert!((scale - 1.0).abs() < 0.001 && hop < 0.001);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use windows::{
     core::Result,
 };
 
-use super::{Font, Frame, Ink, Look, ease_out, progress};
+use super::{Font, Frame, Ink, Layout, Look, ease_out, progress};
 use crate::overlay::ink::{Pose, Rgb, Sprite, WHITE};
 
 const FONT_SIZE: f32 = 32.0;
@@ -37,16 +37,14 @@ impl Look for Typewriter {
         &self.font
     }
 
-    fn max_width(&self) -> f32 {
-        0.86
-    }
-
-    fn centered(&self) -> bool {
-        false
-    }
-
-    fn history(&self) -> usize {
-        HISTORY_ALPHA.len()
+    fn layout(&self) -> Layout {
+        let earlier = HISTORY_ALPHA.len();
+        Layout {
+            max_width: 0.86,
+            centered: false,
+            earlier,
+            ..Layout::default()
+        }
     }
 
     fn draw(&self, frame: &Frame) {
@@ -57,19 +55,20 @@ impl Look for Typewriter {
         let Some(block) = frame.blocks.get(&visit.line) else {
             return;
         };
-        let level = frame.level
-            * if frame.visits.len() == 1 {
-                visit.staying()
-            } else {
-                1.0
-            };
+        let level = frame.presence();
+        // A line on its own already fades in with everything else.
+        let appearing = if frame.visits.len() == 1 {
+            1.0
+        } else {
+            visit.entering()
+        };
         let left = (2.0 * self.font.size).round();
         let bottom = frame.size[1] * 0.86;
         // Older lines scroll up to make room.
         let scroll = (1.0 - ease_out(visit.age / 0.3)) * block.height;
         let mut top = bottom - block.height + scroll;
 
-        self.draw_line(frame, visit.line, left, top, level * visit.entering(), true);
+        self.draw_line(frame, visit.line, left, top, level * appearing, true);
         for (back, alpha) in HISTORY_ALPHA.iter().enumerate() {
             let Some(line) = visit.line.checked_sub(back + 1) else {
                 break;
