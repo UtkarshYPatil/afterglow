@@ -17,7 +17,7 @@ const MIN_WORD_WEIGHT: usize = 2;
 /// Anyone can upload lyrics. These limits are far beyond real songs, but keep a hostile file
 /// from filling the graphics card with giant words.
 const MAX_LINES: usize = 2000;
-const MAX_LETTERS_PER_LINE: usize = 1000;
+const MAX_LETTERS_PER_LINE: usize = 300;
 const MAX_WORDS_PER_LINE: usize = 60;
 const MAX_LETTERS_PER_WORD: usize = 40;
 
@@ -213,16 +213,28 @@ pub fn is_unspaced(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
 }
 
+/// Takes up no space by itself, though it can change how its neighbors are drawn.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+    )
+}
+
 fn finish(mut lines: Vec<Line>) -> Option<Lyrics> {
-    lines.retain(|l| !l.words.is_empty());
     lines.truncate(MAX_LINES);
     for line in &mut lines {
+        let mut letters = 0;
+        line.words.retain(|w| !w.text.chars().all(is_invisible));
         line.words.truncate(MAX_WORDS_PER_LINE);
-        for word in &mut line.words {
+        line.words.retain_mut(|word| {
             word.text
                 .truncate(shortened(&word.text, MAX_LETTERS_PER_WORD).len());
-        }
+            letters += word.text.chars().count();
+            letters <= MAX_LETTERS_PER_LINE
+        });
     }
+    lines.retain(|l| !l.words.is_empty());
     (!lines.is_empty()).then_some(Lyrics { lines })
 }
 
@@ -312,6 +324,25 @@ mod tests {
             long.lines[0].words[0].text.chars().count(),
             MAX_LETTERS_PER_WORD
         );
+    }
+
+    #[test]
+    fn limits_lines_made_of_many_long_words() {
+        let word = format!("  - {{text: {}, start_ms: 1}}\n", "W".repeat(40));
+        let text = ["W"; 60].map(|w| w.repeat(40)).join(" ");
+        let file = format!(
+            "lines:\n- text: {text}\n  start_ms: 1\n  words:\n{}",
+            word.repeat(60)
+        );
+        let letters = |line: &Line| -> usize { line.words.iter().map(|w| w.text.len()).sum() };
+        assert_eq!(letters(&lyricsfile(&file).unwrap().lines[0]), 280);
+    }
+
+    #[test]
+    fn drops_words_that_cannot_be_seen() {
+        let lyrics = lrc("[00:01.00]Hi \u{200b} you\n[00:02.00]\u{feff}").unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].words.len(), 2);
     }
 
     #[test]

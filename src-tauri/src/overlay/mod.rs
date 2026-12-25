@@ -4,6 +4,7 @@ mod glow;
 mod gpu;
 mod ink;
 mod lyrics;
+mod stage;
 mod window;
 
 use std::{
@@ -35,6 +36,7 @@ use gpu::{Gpu, Layers};
 use ink::Ink;
 pub use lyrics::Style;
 use lyrics::{LyricsLayer, Song};
+use stage::Stage;
 use window::{Blocked, Monitor, Window};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -239,6 +241,19 @@ struct Tools {
     gpu: Gpu,
     shader: Shader,
     ink: Ink,
+    stage: Stage,
+}
+
+impl Tools {
+    fn new() -> Result<Self> {
+        let gpu = Gpu::new()?;
+        Ok(Self {
+            shader: Shader::new(&gpu)?,
+            ink: Ink::new(&gpu)?,
+            stage: Stage::new(&gpu)?,
+            gpu,
+        })
+    }
 }
 
 /// One monitor's window and what is in it.
@@ -274,7 +289,10 @@ impl Screen {
         // Only the main monitor shows lyrics, until there is a setting to choose.
         let lyrics = monitor
             .is_primary()
-            .then(|| LyricsLayer::new(&tools.gpu, &tools.ink, &layers, size, monitor.scale))
+            .then(|| {
+                let surface = layers.add(&tools.gpu, [0, 0], size)?;
+                LyricsLayer::new(tools, surface, monitor.scale)
+            })
             .transpose()?;
         layers.apply(&tools.gpu)?;
         Ok(Self {
@@ -339,7 +357,7 @@ impl Screen {
         }
         if let Some(layer) = lyrics {
             let [first, _, second] = frame.look.colors;
-            layer.draw(&tools.ink, [first, second], vsyncs)?;
+            layer.draw(tools, [first, second], vsyncs)?;
         }
         Ok(())
     }
@@ -351,12 +369,7 @@ fn run(shared: &Shared) -> Result<()> {
         thread::sleep(RETRY_DELAY);
         return Ok(());
     }
-    let gpu = Gpu::new()?;
-    let tools = Tools {
-        shader: Shader::new(&gpu)?,
-        ink: Ink::new(&gpu)?,
-        gpu,
-    };
+    let tools = Tools::new()?;
     let mut screens = monitors
         .into_iter()
         .map(|monitor| Screen::new(&tools, monitor))

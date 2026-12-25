@@ -33,7 +33,7 @@ impl Default for Settings {
         Self {
             glow: Mode::Sync,
             show_lyrics: true,
-            style: Style::Kinetic,
+            style: Style::Ship,
             delay: 0,
             song_delays: BTreeMap::new(),
             adjust_all_songs: false,
@@ -177,6 +177,9 @@ mod tests {
                 ..Settings::default()
             }
         );
+        // Ship took Kinetic's place.
+        fs::write(&file, r#"{"style": "kinetic"}"#).unwrap();
+        assert_eq!(Store::open(file.clone()).get().style, Style::Ship);
         fs::remove_file(file).unwrap();
     }
 

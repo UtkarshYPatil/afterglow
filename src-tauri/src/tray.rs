@@ -24,8 +24,9 @@ const MODES: [(Mode, &str); 4] = [
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const STYLES: [(Style, &str); 5] = [
-    (Style::Kinetic, "Kinetic"),
+const STYLES: [(Style, &str); 6] = [
+    (Style::Ship, "Ship"),
+    (Style::Fisheye, "Fisheye"),
     (Style::Typewriter, "Typewriter"),
     (Style::Glass, "Minimal glass"),
     (Style::Constellation, "Constellation"),

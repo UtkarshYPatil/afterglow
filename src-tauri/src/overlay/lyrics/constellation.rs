@@ -3,7 +3,7 @@
 
 use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD, core::Result};
 
-use super::{Block, Font, Frame, Ink, Layout, Look, Visit, mix, smooth, sung_color};
+use super::{Block, Font, Frame, Ink, Layout, Look, Visit, mix, scatter, smooth, sung_color};
 use crate::{
     lyrics::{Word, is_unspaced},
     overlay::ink::{Rgb, WHITE},
@@ -220,14 +220,6 @@ fn gets_star(words: &[Word], i: usize) -> bool {
         || (before.text.ends_with(is_unspaced) && i.is_multiple_of(CHARACTERS_PER_STAR))
 }
 
-/// Random-looking but always the same for the same numbers. From 0 to 1.
-fn scatter(a: usize, b: usize) -> f32 {
-    let mut n = (a as u32).wrapping_mul(0x9e37_79b1) ^ (b as u32).wrapping_mul(0x85eb_ca77);
-    n = (n ^ (n >> 15)).wrapping_mul(0x2c1b_3c6d);
-    n = (n ^ (n >> 12)).wrapping_mul(0x297a_2d39);
-    ((n ^ (n >> 15)) >> 8) as f32 / (1 << 24) as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,14 +255,5 @@ mod tests {
             .map(|c| word(&c.to_string(), false))
             .collect();
         assert_eq!(stars(&words), [0, 4]);
-    }
-
-    #[test]
-    fn scatter_is_steady_and_well_spread() {
-        assert_eq!(scatter(3, 7), scatter(3, 7));
-        let values: Vec<f32> = (0..1000).map(|n| scatter(n, 1)).collect();
-        assert!(values.iter().all(|v| (0.0..1.0).contains(v)));
-        let mean = values.iter().sum::<f32>() / 1000.0;
-        assert!((0.45..0.55).contains(&mean), "{mean}");
     }
 }

@@ -6,7 +6,11 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, HANDLE, HMODULE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{
+                D3D_DRIVER_TYPE_HARDWARE,
+                Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+                ID3DBlob,
+            },
             Direct3D11::*,
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -16,7 +20,7 @@ use windows::{
         },
         System::Threading::WaitForMultipleObjects,
     },
-    core::{Error, Interface, Result},
+    core::{Error, Interface, PCSTR, Result},
 };
 
 /// Longest wait for a frame; runs out only while the monitor is asleep.
@@ -74,6 +78,39 @@ pub fn created<T>(object: Option<T>) -> Result<T> {
     object.ok_or_else(|| Error::from_hresult(E_FAIL))
 }
 
+/// Compiles one function of a shader. The name only appears in error messages.
+pub fn compile(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    let (mut code, mut errors) = (None, None);
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            name,
+            None,
+            None,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let (Err(_), Some(errors)) = (&result, &errors) {
+        eprintln!("shader: {}", String::from_utf8_lossy(&blob_bytes(errors)));
+    }
+    result?;
+    Ok(blob_bytes(&created(code)?))
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
+    // SAFETY: the blob owns this memory and outlives the copy.
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+    .to_vec()
+}
+
 /// Everything shown in one window.
 pub struct Layers {
     root: IDCompositionVisual,
@@ -123,7 +160,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    fn new(gpu: &Gpu, offset: [u32; 2], size: [u32; 2]) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, offset: [u32; 2], size: [u32; 2]) -> Result<Self> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size[0],
             Height: size[1],
@@ -159,6 +196,17 @@ impl Surface {
     /// What to draw on. Stays valid from frame to frame.
     pub fn buffer<T: Interface>(&self) -> Result<T> {
         unsafe { self.swap_chain.GetBuffer(0) }
+    }
+
+    /// The same, for shaders to draw on.
+    pub fn view(&self, gpu: &Gpu) -> Result<ID3D11RenderTargetView> {
+        let buffer: ID3D11Texture2D = self.buffer()?;
+        let mut view = None;
+        unsafe {
+            gpu.device
+                .CreateRenderTargetView(&buffer, None, Some(&mut view))?
+        };
+        created(view)
     }
 
     /// Shows what was drawn. Call only after waiting for this surface.

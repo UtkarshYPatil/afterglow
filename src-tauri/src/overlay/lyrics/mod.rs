@@ -3,9 +3,14 @@
 //! Styles draw purely from the song position, so seeking, pausing or adjusting the timing
 //! can never leave an animation out of step.
 
+mod block;
 mod constellation;
+mod fisheye;
 mod glass;
-mod kinetic;
+#[cfg(test)]
+mod preview;
+mod ship;
+mod stack;
 mod typewriter;
 mod wall;
 
@@ -18,14 +23,16 @@ use serde::{Deserialize, Serialize};
 use windows::core::Result;
 
 use super::{
-    approach,
-    gpu::{Gpu, Layers, Surface},
+    Tools, approach,
+    gpu::Surface,
     ink::{Canvas, Font, Ink, Pose, Rgb, Sheet, Sprite, WHITE},
+    stage::Stage,
 };
 use crate::{
-    lyrics::{Line, Lyrics, Word, is_unspaced},
+    lyrics::{Line, Lyrics, Word},
     palette::Color,
 };
+use block::{Block, Placed};
 
 /// A line appears this long before it is sung, in seconds.
 const LEAD: f32 = 0.35;
@@ -35,10 +42,12 @@ const CROSSFADE: f32 = 0.25;
 const FADE_TIME: f32 = 0.12;
 const INVISIBLE: f32 = 0.01;
 
-/// The part of the screen used for lyrics.
+/// The part of the screen used by styles that don't fill it.
 const WIDTH_SHARE: f32 = 0.88;
 const HEIGHT_SHARE: f32 = 0.42;
 const BOTTOM_GAP_SHARE: f32 = 0.07;
+/// Height in unscaled pixels that the styles filling the screen need. On lower screens, they shrink.
+const STACK_HEIGHT: f32 = 700.0;
 /// Moves album colors toward white, so text stays readable.
 const ACCENT_LIGHTENING: f32 = 0.18;
 
@@ -50,8 +59,11 @@ const COOL_TIME: f32 = 0.5;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
-    /// Words pop and light up as they are sung.
-    Kinetic,
+    /// Big words stack up on a wall that drifts in 3D.
+    #[serde(alias = "kinetic")]
+    Ship,
+    /// Three words behind a lens.
+    Fisheye,
     /// Lyrics typed out as code.
     Typewriter,
     /// One quiet line on a translucent panel.
@@ -92,6 +104,8 @@ impl Visit {
 /// Everything a style needs to draw one frame.
 struct Frame<'a> {
     ink: &'a Ink,
+    /// Whatever is drawn here comes out on top of the ink.
+    stage: &'a Stage,
     size: [f32; 2],
     /// Display scaling, 1.0 for 100%.
     scale: f32,
@@ -131,8 +145,13 @@ struct Layout {
     /// How many earlier and later lines the style draws, too.
     earlier: usize,
     later: usize,
-    /// How long a line stays after it is sung, in seconds.
+    /// How long a line shows before it is sung and stays afterwards, in seconds.
+    lead: f32,
     linger: f32,
+    /// How long a line overlaps with the next one.
+    crossfade: f32,
+    /// Joins the syllables of each word.
+    whole_words: bool,
 }
 
 impl Default for Layout {
@@ -144,7 +163,23 @@ impl Default for Layout {
             row_gap: 1.02,
             earlier: 0,
             later: 0,
+            lead: LEAD,
             linger: 1.2,
+            crossfade: CROSSFADE,
+            whole_words: false,
+        }
+    }
+}
+
+impl Layout {
+    /// For styles that place each word themselves, one after another.
+    fn stacked() -> Self {
+        Self {
+            lead: stack::LEAD,
+            linger: 1.5,
+            crossfade: stack::FADE,
+            whole_words: true,
+            ..Self::default()
         }
     }
 }
@@ -152,6 +187,10 @@ impl Default for Layout {
 trait Look {
     fn font(&self) -> &Font;
     fn layout(&self) -> Layout;
+    /// Uses the whole screen, not just the strip near the bottom.
+    fn fills_screen(&self) -> bool {
+        false
+    }
     /// Shows the drawing turned around its vertical axis by this many degrees.
     fn tilt(&self, _time: f32) -> Option<f32> {
         None
@@ -161,7 +200,10 @@ trait Look {
 
 /// The lyrics on one monitor.
 pub struct LyricsLayer {
+    /// Covers the whole screen.
     canvas: Canvas,
+    /// Position and size of the strip near the bottom.
+    strip: ([f32; 2], [u32; 2]),
     scale: f32,
     look: Option<(Style, Box<dyn Look>)>,
     /// Kept while a tilted style is in use.
@@ -174,19 +216,16 @@ pub struct LyricsLayer {
 }
 
 impl LyricsLayer {
-    pub fn new(
-        gpu: &Gpu,
-        ink: &Ink,
-        layers: &Layers,
-        screen: [u32; 2],
-        scale: f32,
-    ) -> Result<Self> {
-        let [width, height] = screen.map(|v| v as f32);
-        let size = [(width * WIDTH_SHARE) as u32, (height * HEIGHT_SHARE) as u32];
-        let bottom_gap = (height * BOTTOM_GAP_SHARE) as u32;
-        let offset = [(screen[0] - size[0]) / 2, screen[1] - size[1] - bottom_gap];
+    /// `surface` covers the monitor, whose display scaling is `scale`.
+    pub fn new(tools: &Tools, surface: Surface, scale: f32) -> Result<Self> {
+        let [width, height] = surface.size.map(|v| v as f32);
+        let strip = [(width * WIDTH_SHARE) as u32, (height * HEIGHT_SHARE) as u32];
+        // Whole pixels keep text crisp.
+        let left = ((width - strip[0] as f32) / 2.0).floor();
+        let top = (height * (1.0 - BOTTOM_GAP_SHARE)).floor() - strip[1] as f32;
         Ok(Self {
-            canvas: ink.canvas(layers.add(gpu, offset, size)?)?,
+            canvas: tools.ink.canvas(&tools.gpu, surface)?,
+            strip: ([left, top], strip),
             scale,
             look: None,
             sheet: None,
@@ -225,7 +264,7 @@ impl LyricsLayer {
         }
         self.visits = match (&self.song, &self.look) {
             (Some(song), Some((_, look))) if self.level > 0.0 => {
-                visits(&song.lyrics.lines, song.time, look.layout().linger)
+                visits(&song.lyrics.lines, song.time, &look.layout())
             }
             _ => Vec::new(),
         };
@@ -234,8 +273,11 @@ impl LyricsLayer {
 
     fn switch_to(&mut self, ink: &Ink, style: Style, song: Song) -> Result<()> {
         if self.look.as_ref().is_none_or(|(s, _)| *s != style) {
+            let height = self.canvas.surface.size[1] as f32;
+            let stack_scale = self.scale.min(height / STACK_HEIGHT);
             let look: Box<dyn Look> = match style {
-                Style::Kinetic => Box::new(kinetic::Kinetic::new(ink, self.scale)?),
+                Style::Ship => Box::new(ship::Ship::new(ink, stack_scale)?),
+                Style::Fisheye => Box::new(fisheye::Fisheye::new(ink, stack_scale)?),
                 Style::Typewriter => Box::new(typewriter::Typewriter::new(ink, self.scale)?),
                 Style::Glass => Box::new(glass::Glass::new(ink, self.scale)?),
                 Style::Constellation => {
@@ -259,20 +301,32 @@ impl LyricsLayer {
     }
 
     /// Call only after waiting for the surface.
-    pub fn draw(&mut self, ink: &Ink, colors: [Color; 2], vsyncs_per_frame: u32) -> Result<()> {
-        let size = self.canvas.surface.size.map(|v| v as f32);
+    pub fn draw(&mut self, tools: &Tools, colors: [Color; 2], vsyncs_per_frame: u32) -> Result<()> {
+        self.paint(tools, colors)?;
+        self.canvas.surface.present(vsyncs_per_frame)
+    }
+
+    fn paint(&mut self, tools: &Tools, colors: [Color; 2]) -> Result<()> {
+        let Tools { ink, stage, .. } = tools;
+        let (origin, size) = match &self.look {
+            Some((_, look)) if look.fills_screen() => ([0.0; 2], self.canvas.surface.size),
+            _ => self.strip,
+        };
+        let sheet_size = size;
+        let size = size.map(|v| v as f32);
         self.prepare_lines(ink, size[0])?;
         let tilt = match (&self.look, &self.song) {
             (Some((_, look)), Some(song)) => look.tilt(song.time),
             _ => None,
         };
         if tilt.is_some() && self.sheet.is_none() {
-            self.sheet = Some(ink.sheet(self.canvas.surface.size)?);
+            self.sheet = Some(ink.sheet(sheet_size)?);
         }
         let draw = || {
             if let (Some((_, look)), Some(song)) = (&self.look, &self.song) {
                 look.draw(&Frame {
                     ink,
+                    stage,
                     size,
                     scale: self.scale,
                     time: song.time,
@@ -285,11 +339,14 @@ impl LyricsLayer {
             }
         };
         match (tilt, &self.sheet) {
-            (Some(degrees), Some(sheet)) => ink.paint_tilted(&self.canvas, sheet, degrees, draw)?,
-            _ => ink.paint(&self.canvas, draw)?,
+            (Some(degrees), Some(sheet)) => {
+                ink.paint_tilted(&self.canvas, origin, sheet, degrees, draw)?;
+            }
+            _ => ink.paint(&self.canvas, origin, draw)?,
         }
+        stage.paint(&tools.gpu, &self.canvas)?;
         self.blank = self.visits.is_empty();
-        self.canvas.surface.present(vsyncs_per_frame)
+        Ok(())
     }
 
     /// Prepares the lines on screen, plus the next one so it doesn't cause a hitch later.
@@ -321,13 +378,14 @@ impl LyricsLayer {
             return Some(0.0);
         }
         let lines = &song.lyrics.lines;
-        let next = lines.partition_point(|l| l.start - LEAD <= song.time);
-        lines.get(next).map(|l| l.start - LEAD - song.time)
+        let lead = self.look.as_ref().map_or(LEAD, |(_, l)| l.layout().lead);
+        let next = lines.partition_point(|l| l.start - lead <= song.time);
+        lines.get(next).map(|l| l.start - lead - song.time)
     }
 }
 
 /// The current line and the one it is replacing, oldest first.
-fn visits(lines: &[Line], time: f32, linger: f32) -> Vec<Visit> {
+fn visits(lines: &[Line], time: f32, layout: &Layout) -> Vec<Visit> {
     // Never before the previous line starts, or fast lines would pile up.
     let appears = |i: usize| {
         let earliest = if i == 0 {
@@ -335,7 +393,7 @@ fn visits(lines: &[Line], time: f32, linger: f32) -> Vec<Visit> {
         } else {
             lines[i - 1].start
         };
-        (lines[i].start - LEAD).max(earliest)
+        (lines[i].start - layout.lead).max(earliest)
     };
     let current = (0..lines.len()).take_while(|&i| appears(i) <= time).count();
     (current.saturating_sub(2)..current)
@@ -345,7 +403,7 @@ fn visits(lines: &[Line], time: f32, linger: f32) -> Vec<Visit> {
             } else {
                 f32::INFINITY
             };
-            let gone = (lines[line].end + linger).min(replaced + CROSSFADE);
+            let gone = (lines[line].end + layout.linger).min(replaced + layout.crossfade);
             (time < gone).then(|| Visit {
                 line,
                 age: time - appears(line),
@@ -355,117 +413,12 @@ fn visits(lines: &[Line], time: f32, linger: f32) -> Vec<Visit> {
         .collect()
 }
 
-/// A line's words, drawn and arranged in rows.
-struct Block {
-    /// One for each word of the line.
-    words: Vec<Placed>,
-    width: f32,
-    height: f32,
-}
-
-struct Placed {
-    sprite: Sprite,
-    x: f32,
-    y: f32,
-}
-
-impl Placed {
-    fn at(&self, x: f32, y: f32, scale: f32) -> Pose {
-        Pose {
-            x: self.x + x,
-            y: self.y + y,
-            scale,
-        }
-    }
-}
-
-impl Block {
-    fn new(ink: &Ink, font: &Font, layout: &Layout, words: &[Word], width: f32) -> Result<Self> {
-        let sprites = words
-            .iter()
-            .map(|w| ink.sprite(&w.text, font))
-            .collect::<Result<Vec<_>>>()?;
-        let widths: Vec<f32> = sprites.iter().map(|s| s.width).collect();
-        let (positions, width, rows) = arrange(
-            words,
-            &widths,
-            font.space * layout.word_gap,
-            width * layout.max_width,
-            layout.centered,
-        );
-        let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * layout.row_gap;
-        let words = sprites
-            .into_iter()
-            .zip(positions)
-            // Whole pixels keep text crisp while it rests.
-            .map(|(sprite, (x, row))| Placed {
-                sprite,
-                x: x.round(),
-                y: (row as f32 * row_height).round(),
-            })
-            .collect();
-        Ok(Self {
-            words,
-            width,
-            height: rows as f32 * row_height,
-        })
-    }
-}
-
-/// Places words in rows. Returns each word's x and row, the total width, and the row count.
-fn arrange(
-    words: &[Word],
-    widths: &[f32],
-    space: f32,
-    max_width: f32,
-    centered: bool,
-) -> (Vec<(f32, usize)>, f32, usize) {
-    let mut rows: Vec<(Vec<f32>, f32)> = vec![(Vec::new(), 0.0)];
-    let mut gap = 0.0;
-    for (i, width) in widths.iter().enumerate() {
-        // Syllables of one word stay together.
-        let may_break =
-            i > 0 && (words[i - 1].space_after || words[i - 1].text.ends_with(is_unspaced));
-        let last = rows.len() - 1;
-        let fits = rows[last].1 + gap + width <= max_width;
-        if may_break && !fits {
-            rows.push((vec![0.0], *width));
-        } else {
-            let (positions, row_width) = &mut rows[last];
-            positions.push(*row_width + gap);
-            *row_width += gap + width;
-        }
-        gap = if words[i].space_after { space } else { 0.0 };
-    }
-    let total = rows.iter().map(|r| r.1).fold(0.0, f32::max);
-    let right_to_left = words
-        .iter()
-        .flat_map(|w| w.text.chars())
-        .find(|c| c.is_alphabetic())
-        .is_some_and(is_rtl);
-    let mut widths = widths.iter();
-    let mut placed = Vec::with_capacity(words.len());
-    for (row, (positions, row_width)) in rows.iter().enumerate() {
-        let indent = match (centered, right_to_left) {
-            (true, _) => (total - row_width) / 2.0,
-            (false, true) => total - row_width,
-            (false, false) => 0.0,
-        };
-        for (x, width) in positions.iter().zip(widths.by_ref()) {
-            let x = if right_to_left {
-                row_width - x - width
-            } else {
-                *x
-            };
-            placed.push((indent + x, row));
-        }
-    }
-    (placed, total, rows.len())
-}
-
-/// Hebrew, Arabic and related scripts.
-fn is_rtl(c: char) -> bool {
-    matches!(c, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
+/// Random-looking but always the same for the same numbers. From 0 to 1.
+fn scatter(a: usize, b: usize) -> f32 {
+    let mut n = (a as u32).wrapping_mul(0x9e37_79b1) ^ (b as u32).wrapping_mul(0x85eb_ca77);
+    n = (n ^ (n >> 15)).wrapping_mul(0x2c1b_3c6d);
+    n = (n ^ (n >> 12)).wrapping_mul(0x297a_2d39);
+    ((n ^ (n >> 15)) >> 8) as f32 / (1 << 24) as f32
 }
 
 /// How much of a word has been sung, 0 to 1.
@@ -542,7 +495,10 @@ mod tests {
     }
 
     fn shown(lines: &[Line], time: f32) -> Vec<usize> {
-        visits(lines, time, 1.2).iter().map(|v| v.line).collect()
+        visits(lines, time, &Layout::default())
+            .iter()
+            .map(|v| v.line)
+            .collect()
     }
 
     #[test]
@@ -578,7 +534,7 @@ mod tests {
             let next = 12.0 + pause as f32 / 10.0;
             let lines = [line(10.0, 12.0), line(next, next + 2.0)];
             let levels: Vec<f32> = (900..1500)
-                .map(|t| presence(&visits(&lines, t as f32 / 100.0, 1.2)))
+                .map(|t| presence(&visits(&lines, t as f32 / 100.0, &Layout::default())))
                 .collect();
             let jump = levels
                 .windows(2)
@@ -599,31 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn wraps_and_centers_rows_but_keeps_syllables_together() {
-        let mut words = vec![
-            word("aa", 0.0, 1.0),
-            word("bb", 1.0, 2.0),
-            word("cc", 2.0, 3.0),
-        ];
-        let widths = [40.0, 40.0, 30.0];
-        let (placed, width, rows) = arrange(&words, &widths, 10.0, 95.0, true);
-        assert_eq!(
-            (placed, width, rows),
-            (vec![(0.0, 0), (50.0, 0), (30.0, 1)], 90.0, 2)
-        );
-        words[1].space_after = false;
-        let (placed, ..) = arrange(&words, &widths, 10.0, 95.0, false);
-        assert_eq!(placed[2], (90.0, 0), "syllables overflow rather than split");
-    }
-
-    #[test]
-    fn lays_out_right_to_left_scripts_from_the_right() {
-        let words = [word("שלום", 0.0, 1.0), word("עולם", 1.0, 2.0)];
-        let (placed, ..) = arrange(&words, &[40.0, 30.0], 10.0, 500.0, true);
-        assert_eq!(placed, [(40.0, 0), (0.0, 0)]);
-    }
-
-    #[test]
     fn words_overshoot_then_settle_at_full_size() {
         assert_eq!(pop(-1.0), (WAITING_SCALE, 0.0));
         let peak = (0..60)
@@ -639,5 +570,14 @@ mod tests {
         assert_eq!(progress(&word("x", 1.0, 1.0), 0.9), 0.0);
         assert_eq!(progress(&word("x", 1.0, 1.0), 1.0), 1.0);
         assert_eq!(progress(&word("x", 1.0, 3.0), 2.0), 0.5);
+    }
+
+    #[test]
+    fn scatter_is_steady_and_well_spread() {
+        assert_eq!(scatter(3, 7), scatter(3, 7));
+        let values: Vec<f32> = (0..1000).map(|n| scatter(n, 1)).collect();
+        assert!(values.iter().all(|v| (0.0..1.0).contains(v)));
+        let mean = values.iter().sum::<f32>() / 1000.0;
+        assert!((0.45..0.55).contains(&mean), "{mean}");
     }
 }

@@ -3,18 +3,11 @@
 use std::{ffi::c_void, mem::size_of};
 
 use windows::{
-    Win32::Graphics::{
-        Direct3D::{
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
-            ID3DBlob,
-        },
-        Direct3D11::*,
-    },
-    core::{PCSTR, Result, s},
+    Win32::Graphics::{Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Direct3D11::*},
+    core::{Result, s},
 };
 
-use super::gpu::{Gpu, Layers, Surface, created};
+use super::gpu::{Gpu, Layers, Surface, compile, created};
 use crate::palette::Color;
 
 const SHADER: &str = include_str!("glow.hlsl");
@@ -72,11 +65,15 @@ impl Shader {
         let device = &gpu.device;
         unsafe {
             device.CreateVertexShader(
-                &compile(s!("vs"), s!("vs_4_0"))?,
+                &compile(SHADER, s!("glow.hlsl"), s!("vs"), s!("vs_4_0"))?,
                 None,
                 Some(&mut vertex),
             )?;
-            device.CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut pixel))?;
+            device.CreatePixelShader(
+                &compile(SHADER, s!("glow.hlsl"), s!("ps"), s!("ps_4_0"))?,
+                None,
+                Some(&mut pixel),
+            )?;
             device.CreateBuffer(&buffer, None, Some(&mut constants))?;
         }
         Ok(Self {
@@ -85,41 +82,6 @@ impl Shader {
             constants: created(constants)?,
         })
     }
-}
-
-fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    let (mut code, mut errors) = (None, None);
-    let result = unsafe {
-        D3DCompile(
-            SHADER.as_ptr().cast(),
-            SHADER.len(),
-            s!("glow.hlsl"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let (Err(_), Some(errors)) = (&result, &errors) {
-        eprintln!(
-            "glow shader: {}",
-            String::from_utf8_lossy(&blob_bytes(errors))
-        );
-    }
-    result?;
-    Ok(blob_bytes(&created(code)?))
-}
-
-fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
-    // SAFETY: the blob owns this memory and outlives the copy.
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    }
-    .to_vec()
 }
 
 /// The glow of one monitor.
@@ -143,16 +105,8 @@ impl Glow {
             .into_iter()
             .map(|(offset, size)| {
                 let surface = layers.add(gpu, offset, size)?;
-                let buffer: ID3D11Texture2D = surface.buffer()?;
-                let mut view = None;
-                unsafe {
-                    gpu.device
-                        .CreateRenderTargetView(&buffer, None, Some(&mut view))?
-                };
-                Ok(Strip {
-                    surface,
-                    view: created(view)?,
-                })
+                let view = surface.view(gpu)?;
+                Ok(Strip { surface, view })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -262,8 +216,8 @@ mod tests {
 
     #[test]
     fn shader_compiles_and_constants_match_its_layout() {
-        assert!(compile(s!("vs"), s!("vs_4_0")).is_ok());
-        assert!(compile(s!("ps"), s!("ps_4_0")).is_ok());
+        assert!(compile(SHADER, s!("glow.hlsl"), s!("vs"), s!("vs_4_0")).is_ok());
+        assert!(compile(SHADER, s!("glow.hlsl"), s!("ps"), s!("ps_4_0")).is_ok());
         // Constant buffers are laid out in 16-byte rows.
         assert_eq!(size_of::<Constants>(), 80);
     }

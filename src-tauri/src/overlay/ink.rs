@@ -1,10 +1,13 @@
 //! Text and shapes for lyrics, drawn with Direct2D.
 
-use std::mem::ManuallyDrop;
+use std::{cell::Cell, mem::ManuallyDrop};
 
 use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
+        Direct3D11::{
+            ID3D11Device, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+        },
         DirectWrite::*,
         Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGISurface},
     },
@@ -32,15 +35,20 @@ const VIEWING_DISTANCE: f32 = 0.95;
 const UNLIMITED: f32 = 100_000.0;
 
 pub struct Ink {
+    device: ID3D11Device,
     context: ID2D1DeviceContext,
     fonts: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     shadow: ID2D1Effect,
+    /// Where on the canvas everything is drawn from.
+    origin: Cell<[f32; 2]>,
 }
 
 pub struct Canvas {
     pub surface: Surface,
     target: ID2D1Bitmap1,
+    /// The same, for shaders to draw on.
+    pub view: ID3D11RenderTargetView,
 }
 
 /// An intermediate drawing that is shown tilted.
@@ -58,6 +66,9 @@ pub struct Font {
 pub struct Sprite {
     text: ID2D1Bitmap1,
     shadow: ID2D1Bitmap1,
+    /// The same bitmaps, for shaders.
+    pub text_view: ID3D11ShaderResourceView,
+    pub shadow_view: ID3D11ShaderResourceView,
     pub width: f32,
     pub height: f32,
     padding: f32,
@@ -86,18 +97,24 @@ impl Ink {
                 shadow: context.CreateEffect(&CLSID_D2D1Shadow)?,
                 fonts: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 context,
+                device: gpu.device.clone(),
+                origin: Cell::default(),
             })
         }
     }
 
-    pub fn canvas(&self, surface: Surface) -> Result<Canvas> {
+    pub fn canvas(&self, gpu: &Gpu, surface: Surface) -> Result<Canvas> {
         let buffer: IDXGISurface = surface.buffer()?;
         let options = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
         let target = unsafe {
             self.context
                 .CreateBitmapFromDxgiSurface(&buffer, Some(&bitmap_properties(options)))?
         };
-        Ok(Canvas { surface, target })
+        Ok(Canvas {
+            view: surface.view(gpu)?,
+            surface,
+            target,
+        })
     }
 
     /// Uses the first of these font families that is installed.
@@ -200,6 +217,8 @@ impl Ink {
             // Let go of the word's bitmap, so it is freed along with the sprite.
             self.shadow.SetInput(0, None, true);
             Ok(Sprite {
+                text_view: self.view_of(&text)?,
+                shadow_view: self.view_of(&shadow)?,
                 text,
                 shadow,
                 width,
@@ -207,6 +226,16 @@ impl Ink {
                 padding,
             })
         }
+    }
+
+    fn view_of(&self, bitmap: &ID2D1Bitmap1) -> Result<ID3D11ShaderResourceView> {
+        let mut view = None;
+        unsafe {
+            let texture: ID3D11Texture2D = bitmap.GetSurface()?.cast()?;
+            self.device
+                .CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        }
+        created(view)
     }
 
     /// A sheet to draw on before showing it tilted on a canvas of this size.
@@ -225,27 +254,40 @@ impl Ink {
     pub fn paint_tilted(
         &self,
         canvas: &Canvas,
+        origin: [f32; 2],
         sheet: &Sheet,
         degrees: f32,
         draw: impl FnOnce(),
     ) -> Result<()> {
         self.paint_on(&sheet.0, draw)?;
-        let [width, height] = canvas.surface.size.map(|v| v as f32);
+        let D2D_SIZE_F { width, height } = unsafe { sheet.0.GetSize() };
         let (x, y) = (width / 2.0, height / 2.0);
         let view = Matrix4x4::translation(-x, -y, 0.0)
             * Matrix4x4::rotation_y(degrees)
             * Matrix4x4::perspective_projection(width * VIEWING_DISTANCE)
             * Matrix4x4::translation(x, y, 0.0);
-        self.paint_on(&canvas.target, || unsafe {
+        self.paint(canvas, origin, || unsafe {
+            self.set_transform(Matrix3x2::identity());
             let smooth = D2D1_INTERPOLATION_MODE_ANISOTROPIC;
             self.context
                 .DrawBitmap(&sheet.0, None, 1.0, smooth, None, Some(&view));
         })
     }
 
-    /// Clears the canvas and draws on it. Present its surface afterwards.
-    pub fn paint(&self, canvas: &Canvas, draw: impl FnOnce()) -> Result<()> {
-        self.paint_on(&canvas.target, draw)
+    /// Clears the canvas and draws on it, measuring from `origin`. Present its surface afterwards.
+    pub fn paint(&self, canvas: &Canvas, origin: [f32; 2], draw: impl FnOnce()) -> Result<()> {
+        self.origin.set(origin);
+        let result = self.paint_on(&canvas.target, draw);
+        self.origin.set([0.0; 2]);
+        result
+    }
+
+    fn set_transform(&self, transform: Matrix3x2) {
+        let [x, y] = self.origin.get();
+        unsafe {
+            self.context
+                .SetTransform(&(transform * Matrix3x2::translation(x, y)))
+        };
     }
 
     fn paint_on(&self, target: &ID2D1Bitmap1, draw: impl FnOnce()) -> Result<()> {
@@ -264,7 +306,7 @@ impl Ink {
     pub fn draw_shadow(&self, sprite: &Sprite, pose: Pose, alpha: f32) {
         let area = sprite.area(0.0, 1.0);
         unsafe {
-            self.context.SetTransform(&sprite.transform(pose));
+            self.set_transform(sprite.transform(pose));
             let smooth = D2D1_INTERPOLATION_MODE_LINEAR;
             self.context.DrawBitmap(
                 &sprite.shadow,
@@ -288,7 +330,7 @@ impl Ink {
         }
         let area = sprite.area(from, to);
         unsafe {
-            self.context.SetTransform(&sprite.transform(pose));
+            self.set_transform(sprite.transform(pose));
             self.brush.SetColor(&color(rgb, alpha));
             // Direct2D refuses to draw masks in any other mode; their soft edges are in the bitmap.
             self.context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
@@ -302,7 +344,7 @@ impl Ink {
     pub fn dot(&self, [x, y]: [f32; 2], radius: f32, rgb: Rgb, alpha: f32) {
         let point = Vector2 { X: x, Y: y };
         unsafe {
-            self.context.SetTransform(&Matrix3x2::identity());
+            self.set_transform(Matrix3x2::identity());
             self.brush.SetColor(&color(rgb, alpha));
             let dot = D2D1_ELLIPSE {
                 point,
@@ -316,7 +358,7 @@ impl Ink {
     pub fn line(&self, from: [f32; 2], to: [f32; 2], width: f32, rgb: Rgb, alpha: f32) {
         let [from, to] = [from, to].map(|[x, y]| Vector2 { X: x, Y: y });
         unsafe {
-            self.context.SetTransform(&Matrix3x2::identity());
+            self.set_transform(Matrix3x2::identity());
             self.brush.SetColor(&color(rgb, alpha));
             self.context.DrawLine(from, to, &self.brush, width, None);
         }
@@ -324,7 +366,7 @@ impl Ink {
 
     pub fn fill_box(&self, area: D2D_RECT_F, radius: f32, rgb: Rgb, alpha: f32) {
         unsafe {
-            self.context.SetTransform(&Matrix3x2::identity());
+            self.set_transform(Matrix3x2::identity());
             self.brush.SetColor(&color(rgb, alpha));
             self.context
                 .FillRoundedRectangle(&rounded(area, radius), &self.brush);
@@ -333,7 +375,7 @@ impl Ink {
 
     pub fn outline_box(&self, area: D2D_RECT_F, radius: f32, rgb: Rgb, alpha: f32, width: f32) {
         unsafe {
-            self.context.SetTransform(&Matrix3x2::identity());
+            self.set_transform(Matrix3x2::identity());
             self.brush.SetColor(&color(rgb, alpha));
             self.context
                 .DrawRoundedRectangle(&rounded(area, radius), &self.brush, width, None);
@@ -342,6 +384,12 @@ impl Ink {
 }
 
 impl Sprite {
+    /// Including the padding, in pixels. The word is in the middle.
+    pub fn bitmap_size(&self) -> [f32; 2] {
+        let size = unsafe { self.text.GetPixelSize() };
+        [size.width as f32, size.height as f32]
+    }
+
     /// The slice between two fractions of the word's width, in the bitmap and around the word.
     /// Outer edges include the padding.
     fn area(&self, from: f32, to: f32) -> (D2D_RECT_F, D2D_RECT_F) {
