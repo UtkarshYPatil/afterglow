@@ -17,6 +17,23 @@ const CELL: [u32; 2] = [330, 206];
 const BLUE: [f32; 3] = [28.0, 80.0, 125.0];
 const COLORS: [Color; 2] = [[0.05, 0.25, 0.75], [0.8, 0.1, 0.3]];
 
+const STYLES: [Style; 14] = [
+    Style::Ship,
+    Style::Fisheye,
+    Style::Visual,
+    Style::FisheyeVisual,
+    Style::Butter,
+    Style::SlotMachine,
+    Style::Silk,
+    Style::Codestyle,
+    Style::CodestyleVisual,
+    Style::Wall,
+    Style::Constellation,
+    Style::Branches,
+    Style::Web,
+    Style::Glass,
+];
+
 /// Lines of (word, seconds until the next one).
 const LINES: [&[(&str, f32)]; 5] = [
     &[
@@ -90,19 +107,7 @@ fn draws_every_style() {
     let tools = Tools::new().unwrap();
     let lyrics = song();
     let wanted = env::var("STYLES").unwrap_or_default();
-    for style in [
-        Style::Ship,
-        Style::Fisheye,
-        Style::Visual,
-        Style::FisheyeVisual,
-        Style::Butter,
-        Style::SlotMachine,
-        Style::Silk,
-        Style::Typewriter,
-        Style::Glass,
-        Style::Constellation,
-        Style::Wall,
-    ] {
+    for style in STYLES {
         let name = serde_json::to_string(&style).unwrap();
         let name = name.trim_matches('"');
         if !wanted.is_empty() && !wanted.split(' ').any(|w| w == name) {
@@ -136,6 +141,31 @@ fn draws_every_style() {
             imageops::replace(&mut sheet, &picture, x.into(), y.into());
         }
         sheet.save(folder.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+/// Run with --release and --nocapture. The numbers only mean something next to each other.
+#[test]
+#[ignore = "prints how long each style takes to draw"]
+fn times_every_style() {
+    let tools = Tools::new().unwrap();
+    let lyrics = song();
+    for style in STYLES {
+        let surface = Surface::new(&tools.gpu, [0, 0], [2560, 1600]).unwrap();
+        let mut layer = LyricsLayer::new(&tools, surface, 1.5).unwrap();
+        let mut show = |time: f32| {
+            let lyrics = lyrics.clone();
+            let song = Song { lyrics, time };
+            layer.update(&tools.ink, Some((style, song)), 0.1).unwrap();
+            layer.paint(&tools, COLORS).unwrap();
+        };
+        // The first time around, words still have to be prepared.
+        (80..200).for_each(|t| show(t as f32 / 100.0));
+        let start = std::time::Instant::now();
+        let frames = 600;
+        (0..frames).for_each(|i| show(1.0 + 5.5 * i as f32 / frames as f32));
+        let took = start.elapsed().as_secs_f32() * 1000.0 / frames as f32;
+        println!("{style:?}: {took:.3} ms a frame");
     }
 }
 

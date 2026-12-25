@@ -11,7 +11,7 @@ use windows::{
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, Result, w},
 };
-use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::gpu::{Gpu, Surface, created};
 
@@ -29,8 +29,6 @@ const SHADOW_BLUR: f32 = 0.07;
 const SHADOW_PASSES: usize = 3;
 /// Larger than any screen; graphics cards accept no more than 16384.
 const MAX_SPRITE_SIZE: u32 = 8192;
-/// Distance of the viewer from a tilted sheet, relative to its width. Closer looks more dramatic.
-const VIEWING_DISTANCE: f32 = 0.95;
 /// Solid icons by Phosphor, MIT license. Typing the name of an icon draws it.
 const ICONS: &[u8] = include_bytes!("../../fonts/Phosphor-Fill.ttf");
 const ICONS_FAMILY: PCWSTR = w!("Phosphor-Fill");
@@ -41,6 +39,7 @@ const UNLIMITED: f32 = 100_000.0;
 
 pub struct Ink {
     device: ID3D11Device,
+    factory: ID2D1Factory1,
     context: ID2D1DeviceContext,
     fonts: IDWriteFactory5,
     icons: Icons,
@@ -68,9 +67,6 @@ pub struct Canvas {
     pub view: ID3D11RenderTargetView,
 }
 
-/// An intermediate drawing that is shown tilted.
-pub struct Sheet(ID2D1Bitmap1);
-
 pub struct Font {
     format: IDWriteTextFormat,
     /// Letter height in pixels.
@@ -82,8 +78,7 @@ pub struct Font {
 /// A word drawn once and reused every frame.
 pub struct Sprite {
     text: ID2D1Bitmap1,
-    shadow: ID2D1Bitmap1,
-    /// The same bitmaps, for shaders.
+    /// The word and its shadow, for shaders.
     pub text_view: ID3D11ShaderResourceView,
     pub shadow_view: ID3D11ShaderResourceView,
     pub width: f32,
@@ -118,6 +113,7 @@ impl Ink {
                 shadow: context.CreateEffect(&CLSID_D2D1Shadow)?,
                 icons: Icons::new(&fonts)?,
                 fonts,
+                factory,
                 context,
                 device: gpu.device.clone(),
                 origin: Cell::default(),
@@ -269,7 +265,6 @@ impl Ink {
                 text_view: self.smooth_view_of(&text)?,
                 shadow_view: self.view_of(&shadow)?,
                 text,
-                shadow,
                 width,
                 height,
                 padding,
@@ -310,42 +305,6 @@ impl Ink {
         created(view)
     }
 
-    /// A sheet to draw on before showing it tilted on a canvas of this size.
-    pub fn sheet(&self, size: [u32; 2]) -> Result<Sheet> {
-        let size = D2D_SIZE_U {
-            width: size[0],
-            height: size[1],
-        };
-        let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
-        Ok(Sheet(unsafe {
-            self.context.CreateBitmap(size, None, 0, &properties)?
-        }))
-    }
-
-    /// Like `paint`, but turns the drawing around its vertical axis by some degrees.
-    pub fn paint_tilted(
-        &self,
-        canvas: &Canvas,
-        origin: [f32; 2],
-        sheet: &Sheet,
-        degrees: f32,
-        draw: impl FnOnce(),
-    ) -> Result<()> {
-        self.paint_on(&sheet.0, draw)?;
-        let D2D_SIZE_F { width, height } = unsafe { sheet.0.GetSize() };
-        let (x, y) = (width / 2.0, height / 2.0);
-        let view = Matrix4x4::translation(-x, -y, 0.0)
-            * Matrix4x4::rotation_y(degrees)
-            * Matrix4x4::perspective_projection(width * VIEWING_DISTANCE)
-            * Matrix4x4::translation(x, y, 0.0);
-        self.paint(canvas, origin, || unsafe {
-            self.set_transform(Matrix3x2::identity());
-            let smooth = D2D1_INTERPOLATION_MODE_ANISOTROPIC;
-            self.context
-                .DrawBitmap(&sheet.0, None, 1.0, smooth, None, Some(&view));
-        })
-    }
-
     /// Clears the canvas and draws on it, measuring from `origin`. Present its surface afterwards.
     pub fn paint(&self, canvas: &Canvas, origin: [f32; 2], draw: impl FnOnce()) -> Result<()> {
         self.origin.set(origin);
@@ -373,26 +332,6 @@ impl Ink {
             self.context.SetTarget(None);
             result
         }
-    }
-
-    pub fn draw_shadow(&self, sprite: &Sprite, pose: Pose, alpha: f32) {
-        let area = sprite.area(0.0, 1.0);
-        unsafe {
-            self.set_transform(sprite.transform(pose));
-            let smooth = D2D1_INTERPOLATION_MODE_LINEAR;
-            self.context.DrawBitmap(
-                &sprite.shadow,
-                Some(&area.1),
-                alpha,
-                smooth,
-                Some(&area.0),
-                None,
-            );
-        }
-    }
-
-    pub fn draw_text(&self, sprite: &Sprite, pose: Pose, rgb: Rgb, alpha: f32) {
-        self.draw_part(sprite, pose, rgb, alpha, 0.0, 1.0);
     }
 
     /// Draws a vertical slice of a word, given as fractions of its width.
@@ -427,12 +366,33 @@ impl Ink {
         }
     }
 
-    pub fn line(&self, from: [f32; 2], to: [f32; 2], width: f32, rgb: Rgb, alpha: f32) {
-        let [from, to] = [from, to].map(|[x, y]| Vector2 { X: x, Y: y });
-        unsafe {
-            self.set_transform(Matrix3x2::identity());
-            self.brush.SetColor(&color(rgb, alpha));
-            self.context.DrawLine(from, to, &self.brush, width, None);
+    /// Draws a line through each of these lists of points.
+    pub fn paths(&self, paths: &[Vec<[f32; 2]>], width: f32, rgb: Rgb, alpha: f32) {
+        let shape = || -> Result<ID2D1PathGeometry1> {
+            unsafe {
+                let shape = self.factory.CreatePathGeometry()?;
+                let sink = shape.Open()?;
+                for path in paths {
+                    let points: Vec<Vector2> =
+                        path.iter().map(|&[x, y]| Vector2 { X: x, Y: y }).collect();
+                    let Some((first, rest)) = points.split_first() else {
+                        continue;
+                    };
+                    sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLines(rest);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.Close()?;
+                Ok(shape)
+            }
+        };
+        // Fails only without memory, and then painting the canvas reports it, too.
+        if let Ok(shape) = shape() {
+            unsafe {
+                self.set_transform(Matrix3x2::identity());
+                self.brush.SetColor(&color(rgb, alpha));
+                self.context.DrawGeometry(&shape, &self.brush, width, None);
+            }
         }
     }
 

@@ -1,47 +1,47 @@
-//! Words hang from stars. As each word is sung its star lights up, and a line reaches out
-//! to arrive at the next star just in time.
+//! Every word is a star. Lines join them up into a constellation that keeps growing for a while,
+//! then the sky clears for the next one.
 
 use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD, core::Result};
 
-use super::{Block, Font, Frame, Ink, Layout, Look, Visit, mix, scatter, smooth, sung_color};
-use crate::{
-    lyrics::{Word, is_unspaced},
-    overlay::ink::{Rgb, WHITE},
+use super::{
+    Font, Frame, Ink, Layout, Look, Sprite, WHITE, scatter,
+    scene::{self, Scene, Spot},
+    smooth, stack,
 };
 
-const FONT_SIZE: f32 = 30.0;
-const WAITING_ALPHA: f32 = 0.3;
-/// How far stars stray from a straight row, relative to the font size.
-const STRAY: f32 = 0.7;
-/// Height of a star above its word.
-const STAR_HEIGHT: f32 = 0.42;
-const STAR_RADIUS: f32 = 0.09;
-/// In scripts without spaces, only every few characters get a star.
-const CHARACTERS_PER_STAR: usize = 4;
-/// Faint stars in the background.
-const DUST: usize = 34;
+/// Everything else is relative to this.
+const FONT_SIZE: f32 = 36.0;
+const LINES: usize = 2;
+/// Share of the screen that the stars spread over.
+const WIDTH: f32 = 0.6;
+const HEIGHT: f32 = 0.36;
+
+const STAR_SIZE: f32 = 1.0;
+const RING: f32 = 0.62;
+const LABEL_AWAY: f32 = 1.15;
+const LINE_WIDTH: f32 = 0.05;
+/// A line sets off toward the next star this long before its word, and leaves a gap at each star.
+const LINE_LEAD: f32 = 0.1;
+const LINE_TIME: f32 = 0.18;
+const LINE_GAP: f32 = 0.5;
+const OLD_LINE_ALPHA: f32 = 0.4;
+/// The sky sways by this much.
+const SWAY: f32 = 0.3;
 
 pub struct Constellation {
     font: Font,
+    star: Sprite,
 }
 
 impl Constellation {
     pub fn new(ink: &Ink, scale: f32) -> Result<Self> {
         let families = ["Segoe UI Variable Display", "Segoe UI"];
+        let size = FONT_SIZE * scale;
         Ok(Self {
-            font: ink.font(&families, DWRITE_FONT_WEIGHT_SEMI_BOLD, FONT_SIZE * scale)?,
+            font: ink.font(&families, DWRITE_FONT_WEIGHT_SEMI_BOLD, size)?,
+            star: ink.icon("star-four", &ink.icon_font(STAR_SIZE * size)?)?,
         })
     }
-}
-
-/// A star and the words (or syllables) that hang from it.
-struct Star {
-    words: std::ops::Range<usize>,
-    /// How far this star strays from its row, in pixels.
-    stray: f32,
-    /// Where it is on screen.
-    at: [f32; 2],
-    row: f32,
 }
 
 impl Look for Constellation {
@@ -51,209 +51,138 @@ impl Look for Constellation {
 
     fn layout(&self) -> Layout {
         Layout {
-            max_width: 0.72,
-            word_gap: 3.2,
-            row_gap: 2.3,
-            linger: 1.6,
-            ..Layout::default()
+            earlier: LINES - 1,
+            later: LINES - 1,
+            crossfade: scene::CROSSFADE,
+            ..Layout::stacked()
         }
     }
 
+    fn fills_screen(&self) -> bool {
+        true
+    }
+
+    fn written(&self, word: &str) -> String {
+        word.to_lowercase()
+    }
+
     fn draw(&self, frame: &Frame) {
-        self.draw_dust(frame);
-        for visit in frame.visits {
-            let Some(block) = frame.blocks.get(&visit.line) else {
-                continue;
-            };
-            self.draw_line(frame, visit, block);
+        for scene in scene::scenes(frame, LINES) {
+            self.draw_sky(frame, &scene);
         }
     }
 }
 
 impl Constellation {
-    fn draw_line(&self, frame: &Frame, visit: &Visit, block: &Block) {
+    fn draw_sky(&self, frame: &Frame, scene: &Scene) {
         let em = self.font.size;
-        let ink = frame.ink;
-        let words = &frame.lines[visit.line].words;
-        let accent = frame.accents[visit.line % 2];
-        // The old constellation sinks away before the new one appears.
-        let entering = smooth((visit.age - 0.1) / 0.25);
-        let staying = smooth((visit.left - 0.08) / 0.17);
-        let alpha = entering * staying * frame.level;
-        // The whole sky drifts very slowly.
-        let left = (frame.size[0] - block.width) / 2.0 + 0.25 * em * (0.37 * frame.time).sin();
-        let top = (frame.size[1] - block.height) / 2.0
-            + 0.4 * em * ((1.0 - entering) - (1.0 - staying))
-            + 0.12 * em * (0.53 * frame.time).cos();
-        let stars = self.stars(visit.line, words, block, [left, top]);
+        let stars = places(scene.number, scene.words.len(), frame.size);
+        let sway = [
+            SWAY * em * (0.31 * frame.time).sin(),
+            SWAY * em * (0.23 * frame.time).cos(),
+        ];
+        let stars: Vec<[f32; 2]> = stars
+            .into_iter()
+            .map(|[x, y]| [x + sway[0], y + sway[1]])
+            .collect();
 
-        for pair in stars.windows(2).filter(|pair| pair[0].row == pair[1].row) {
-            let [from, to] = [&pair[0], &pair[1]];
-            let (start, end) = (words[from.words.start].start, words[to.words.start].start);
-            let reached = smooth((frame.time - start) / (end - start).max(0.05));
-            if reached > 0.0 {
-                let tip = std::array::from_fn(|i| from.at[i] + (to.at[i] - from.at[i]) * reached);
-                ink.line(from.at, tip, 0.16 * em, accent, 0.16 * alpha);
-                ink.line(
-                    from.at,
-                    tip,
-                    0.045 * em,
-                    mix(accent, WHITE, 0.45),
-                    0.85 * alpha,
-                );
+        let mut settled = Vec::new();
+        for (i, pair) in scene.words.windows(2).enumerate() {
+            let grown = smooth((pair[1].since + LINE_LEAD) / LINE_TIME);
+            if grown <= 0.0 {
+                continue;
+            }
+            let line = joined(stars[i], stars[i + 1], LINE_GAP * em, grown);
+            if pair[1].old >= 1.0 {
+                settled.push(line);
+            } else {
+                let alpha = 1.0 + (OLD_LINE_ALPHA - 1.0) * pair[1].old;
+                scene::stroke(frame, &[line], LINE_WIDTH * em, alpha * scene.level);
             }
         }
-        let poses: Vec<_> = stars
-            .iter()
-            .flat_map(|star| star.words.clone().map(move |i| (i, star.stray)))
-            .map(|(i, stray)| (i, block.words[i].at(left, top + stray, 1.0)))
-            .collect();
-        let lit = |word: &Word| {
-            WAITING_ALPHA + (1.0 - WAITING_ALPHA) * smooth((frame.time - word.start) / 0.12)
-        };
-        for (i, pose) in &poses {
-            ink.draw_shadow(&block.words[*i].sprite, *pose, alpha * lit(&words[*i]));
-        }
-        for (i, pose) in &poses {
-            let color = sung_color(&words[*i], frame.time, accent);
-            ink.draw_text(
-                &block.words[*i].sprite,
-                *pose,
-                color,
-                alpha * lit(&words[*i]),
-            );
-        }
-        for star in &stars {
-            self.draw_star(
-                ink,
-                star.at,
-                frame.time - words[star.words.start].start,
-                accent,
-                alpha,
-            );
+        let alpha = OLD_LINE_ALPHA * scene.level;
+        scene::stroke(frame, &settled, LINE_WIDTH * em, alpha);
+
+        for (i, spot) in scene.words.iter().enumerate() {
+            // Not the end: lines can overlap, and then words are not in order.
+            if spot.since < 0.0 {
+                continue;
+            }
+            // Away from the lines that lead to the star.
+            let around = [i.checked_sub(1), Some(i + 1)];
+            let around: Vec<f32> = around
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Some(stars.get(n)?[1]))
+                .collect();
+            let lines = around.iter().sum::<f32>() / around.len().max(1) as f32;
+            let below = lines <= stars[i][1];
+            self.draw_star(frame, spot, stars[i], below, scene.level);
         }
     }
 
-    fn stars(&self, line: usize, words: &[Word], block: &Block, origin: [f32; 2]) -> Vec<Star> {
+    fn draw_star(&self, frame: &Frame, spot: &Spot, at: [f32; 2], below: bool, level: f32) {
         let em = self.font.size;
-        let new_row = |i: usize| i > 0 && block.words[i].y != block.words[i - 1].y;
-        let starts: Vec<usize> = (0..words.len())
-            .filter(|&i| gets_star(words, i) || new_row(i))
-            .collect();
-        let ends = starts.iter().skip(1).copied().chain([words.len()]);
-        starts
-            .iter()
-            .zip(ends)
-            .enumerate()
-            .map(|(n, (&start, end))| {
-                let (first, last) = (&block.words[start], &block.words[end - 1]);
-                // Alternating up and down with a random amount makes a lively zigzag.
-                let side = if n % 2 == 0 { 1.0 } else { -1.0 };
-                let stray = side * STRAY * em * (0.35 + 0.65 * scatter(line, n));
-                // Right-to-left scripts put the last syllable on the left.
-                let left = first.x.min(last.x);
-                let right = (first.x + first.sprite.width).max(last.x + last.sprite.width);
-                let x = origin[0] + (left + right) / 2.0;
-                let y = origin[1] + first.y + stray - STAR_HEIGHT * em;
-                Star {
-                    words: start..end,
-                    stray,
-                    at: [x, y],
-                    row: first.y,
-                }
-            })
-            .collect()
-    }
+        let (scale, alpha) = (spot.scale(1.0), spot.alpha() * level);
+        let color = super::mix(WHITE, stack::tint(frame.accents[0]), spot.old);
+        let new = (1.0 - spot.old) * alpha;
+        frame.ink.dot(at, 1.1 * em, WHITE, 0.1 * new);
+        let ring = RING * em * (0.7 + 0.3 * smooth(spot.since / 0.3));
+        scene::ring(frame, at, ring, LINE_WIDTH * em, 0.6 * new);
+        let place = |[x, y]: [f32; 2]| [at[0] + scale * x, at[1] + scale * y];
+        frame.stage.shadow(&self.star, stack::SHADOW * alpha, place);
+        frame.stage.text(&self.star, color, alpha, place);
 
-    /// A star flares up when its word is sung, then keeps glowing.
-    fn draw_star(&self, ink: &Ink, at: [f32; 2], since: f32, accent: Rgb, alpha: f32) {
-        let radius = STAR_RADIUS * self.font.size;
-        if since <= 0.0 {
-            ink.dot(at, 0.7 * radius, WHITE, 0.35 * alpha);
-            return;
-        }
-        let flare = (-5.0 * since).exp();
-        let size = radius * (1.0 + 1.3 * flare);
-        ink.dot(at, 3.6 * size, accent, 0.12 * alpha);
-        ink.dot(at, 2.1 * size, accent, 0.28 * alpha);
-        ink.dot(at, size, WHITE, alpha);
-        let ray = radius * (2.4 + 9.0 * flare);
-        for [dx, dy] in [[ray, 0.0], [0.0, ray]] {
-            let ends = [[at[0] - dx, at[1] - dy], [at[0] + dx, at[1] + dy]];
-            ink.line(
-                ends[0],
-                ends[1],
-                0.35 * radius,
-                WHITE,
-                (0.25 + 0.6 * flare) * alpha,
-            );
-        }
-    }
-
-    /// Dim, twinkling stars that stay while the constellations come and go.
-    fn draw_dust(&self, frame: &Frame) {
-        for n in 0..DUST {
-            let across = scatter(n, 1);
-            let at = [
-                frame.size[0] * (0.08 + 0.84 * across),
-                frame.size[1] * (0.08 + 0.84 * scatter(n, 2)),
-            ];
-            let twinkle = 0.5 + 0.5 * (frame.time * (0.6 + scatter(n, 3)) + 6.3 * across).sin();
-            // Fades out toward the sides, so the sky has no visible edge.
-            let edge = smooth((0.5 - (across - 0.5).abs()) * 4.0);
-            let radius = frame.scale * (0.7 + 0.9 * scatter(n, 4));
-            frame.ink.dot(
-                at,
-                radius,
-                WHITE,
-                frame.presence() * edge * (0.12 + 0.4 * twinkle),
-            );
-        }
+        let away = LABEL_AWAY * em * (0.55 + 0.45 * scale);
+        let sprite = &spot.word.sprite;
+        let x = scene::keep_inside(frame, at[0], sprite.width / 2.0, &self.font);
+        let y = at[1] + if below { away } else { -away };
+        scene::write(frame, spot, sprite, [x, y], [scale, 1.0], alpha);
     }
 }
 
-fn gets_star(words: &[Word], i: usize) -> bool {
-    let Some(before) = i.checked_sub(1).map(|i| &words[i]) else {
-        return true;
-    };
-    before.space_after
-        || (before.text.ends_with(is_unspaced) && i.is_multiple_of(CHARACTERS_PER_STAR))
+/// Where the stars of a sky are. They wander from left to right, up and down.
+fn places(sky: usize, count: usize, [width, height]: [f32; 2]) -> Vec<[f32; 2]> {
+    let step = WIDTH / count.max(6) as f32;
+    let start = 0.5 - step * (count.max(1) - 1) as f32 / 2.0;
+    let turn = 6.3 * scatter(sky, 1);
+    (0..count)
+        .map(|i| {
+            let own = |n: usize| 2.0 * scatter(sky, 4 * i + n) - 1.0;
+            let x = start + step * (i as f32 + 0.28 * own(2));
+            let wave = (1.9 * i as f32 + turn).sin();
+            let y = 0.5 + HEIGHT / 2.0 * (0.7 * wave + 0.3 * own(3));
+            [x * width, y * height]
+        })
+        .collect()
+}
+
+/// A line between two stars that stops short of both.
+fn joined(from: [f32; 2], to: [f32; 2], gap: f32, grown: f32) -> Vec<[f32; 2]> {
+    let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+    let length = dx.hypot(dy).max(1.0);
+    let gap = (gap / length).min(0.4);
+    let point = |share: f32| [from[0] + dx * share, from[1] + dy * share];
+    vec![point(gap), point(gap + (1.0 - 2.0 * gap) * grown)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn word(text: &str, space_after: bool) -> Word {
-        Word {
-            text: text.into(),
-            start: 0.0,
-            end: 1.0,
-            space_after,
+    #[test]
+    fn stars_stay_on_the_screen_and_apart() {
+        for sky in 0..50 {
+            for count in [1, 5, 14, 40] {
+                let stars = places(sky, count, [1000.0, 600.0]);
+                for [x, y] in &stars {
+                    assert!((150.0..850.0).contains(x) && (150.0..450.0).contains(y));
+                }
+                for pair in stars.windows(2).filter(|_| count <= 14) {
+                    let apart = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                    assert!(apart > 15.0, "{apart} in sky {sky} of {count}");
+                }
+            }
         }
-    }
-
-    fn stars(words: &[Word]) -> Vec<usize> {
-        (0..words.len()).filter(|&i| gets_star(words, i)).collect()
-    }
-
-    #[test]
-    fn syllables_share_a_star() {
-        let words = [
-            word("Good", true),
-            word("to", false),
-            word("night", true),
-            word("moon", true),
-        ];
-        assert_eq!(stars(&words), [0, 1, 3]);
-    }
-
-    #[test]
-    fn scripts_without_spaces_get_a_star_every_few_characters() {
-        let words: Vec<_> = "君の名前を呼ぶ声"
-            .chars()
-            .map(|c| word(&c.to_string(), false))
-            .collect();
-        assert_eq!(stars(&words), [0, 4]);
     }
 }

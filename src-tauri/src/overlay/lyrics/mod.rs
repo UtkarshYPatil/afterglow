@@ -4,7 +4,9 @@
 //! can never leave an animation out of step.
 
 mod block;
+mod branches;
 mod butter;
+mod codestyle;
 mod constellation;
 mod fisheye;
 mod glass;
@@ -12,13 +14,15 @@ mod icons;
 mod letters;
 #[cfg(test)]
 mod preview;
+mod rows;
+mod scene;
 mod ship;
 mod silk;
 mod slot;
 mod stack;
-mod typewriter;
 mod visual;
 mod wall;
+mod web;
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -31,7 +35,7 @@ use windows::core::Result;
 use super::{
     Tools, approach,
     gpu::Surface,
-    ink::{Canvas, Font, Ink, Pose, Rgb, Sheet, Sprite, WHITE},
+    ink::{Canvas, Font, Ink, Pose, Rgb, Sprite, WHITE},
     stage::{self, Stage},
 };
 use crate::{
@@ -57,11 +61,6 @@ const STACK_HEIGHT: f32 = 700.0;
 /// Moves album colors toward white, so text stays readable.
 const ACCENT_LIGHTENING: f32 = 0.18;
 
-/// How small words are before they are sung.
-const WAITING_SCALE: f32 = 0.96;
-/// How long a sung word takes to turn from the album's color to white.
-const COOL_TIME: f32 = 0.5;
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
@@ -81,12 +80,19 @@ pub enum Style {
     /// Words come into focus where they stand.
     Silk,
     /// Lyrics typed out as code.
-    Typewriter,
+    #[serde(alias = "typewriter")]
+    Codestyle,
+    /// Codestyle with icons.
+    CodestyleVisual,
     /// One quiet line on a translucent panel.
     Glass,
-    /// Words hang from stars, joined up as they are sung.
+    /// Every word is a star, and lines join them up.
     Constellation,
-    /// The whole song on a tilted wall that rises line by line.
+    /// Words grow on twigs from a line that draws itself.
+    Branches,
+    /// A spider spins a thread for every word.
+    Web,
+    /// The whole song as a rising wall of capitals.
     Wall,
 }
 
@@ -166,8 +172,9 @@ struct Layout {
     /// How long a line shows before it is sung and stays afterwards, in seconds.
     lead: f32,
     linger: f32,
-    /// How long a line overlaps with the next one.
+    /// How long a line overlaps with the next one, and how many lines there are at once at most.
     crossfade: f32,
+    most_lines: usize,
     /// Joins the syllables of each word.
     whole_words: bool,
     /// Makes room for icons in front of their words.
@@ -187,6 +194,7 @@ impl Default for Layout {
             lead: LEAD,
             linger: 1.2,
             crossfade: CROSSFADE,
+            most_lines: 2,
             whole_words: false,
             inline_icons: false,
         }
@@ -212,14 +220,18 @@ trait Look {
     fn icons(&self) -> Option<&Font> {
         None
     }
+    /// A second font to prepare words in, for all of them or only the last one of each line.
+    fn second_font(&self, _last: bool) -> Option<&Font> {
+        None
+    }
+    /// How a word is written, such as in capitals.
+    fn written(&self, word: &str) -> String {
+        word.into()
+    }
     fn layout(&self) -> Layout;
     /// Uses the whole screen, not just the strip near the bottom.
     fn fills_screen(&self) -> bool {
         false
-    }
-    /// Shows the drawing turned around its vertical axis by this many degrees.
-    fn tilt(&self, _time: f32) -> Option<f32> {
-        None
     }
     fn draw(&self, frame: &Frame);
 }
@@ -232,8 +244,6 @@ pub struct LyricsLayer {
     strip: ([f32; 2], [u32; 2]),
     scale: f32,
     look: Option<(Style, Box<dyn Look>)>,
-    /// Kept while a tilted style is in use.
-    sheet: Option<Sheet>,
     song: Option<Song>,
     blocks: BTreeMap<usize, Block>,
     visits: Vec<Visit>,
@@ -254,7 +264,6 @@ impl LyricsLayer {
             strip: ([left, top], strip),
             scale,
             look: None,
-            sheet: None,
             song: None,
             blocks: BTreeMap::new(),
             visits: Vec::new(),
@@ -309,14 +318,18 @@ impl LyricsLayer {
                 Style::Butter => Box::new(butter::Butter::new(ink, stack_scale)?),
                 Style::SlotMachine => Box::new(slot::SlotMachine::new(ink, stack_scale)?),
                 Style::Silk => Box::new(silk::Silk::new(ink, stack_scale)?),
-                Style::Typewriter => Box::new(typewriter::Typewriter::new(ink, self.scale)?),
+                Style::Codestyle => Box::new(codestyle::Codestyle::new(ink, stack_scale, false)?),
+                Style::CodestyleVisual => {
+                    Box::new(codestyle::Codestyle::new(ink, stack_scale, true)?)
+                }
+                Style::Branches => Box::new(branches::Branches::new(ink, stack_scale)?),
+                Style::Web => Box::new(web::Web::new(ink, stack_scale)?),
                 Style::Glass => Box::new(glass::Glass::new(ink, self.scale)?),
                 Style::Constellation => {
-                    Box::new(constellation::Constellation::new(ink, self.scale)?)
+                    Box::new(constellation::Constellation::new(ink, stack_scale)?)
                 }
-                Style::Wall => Box::new(wall::Wall::new(ink, self.scale)?),
+                Style::Wall => Box::new(wall::Wall::new(ink, stack_scale)?),
             };
-            self.sheet = None;
             self.look = Some((style, look));
             self.blocks.clear();
         }
@@ -343,16 +356,8 @@ impl LyricsLayer {
             Some((_, look)) if look.fills_screen() => ([0.0; 2], self.canvas.surface.size),
             _ => self.strip,
         };
-        let sheet_size = size;
         let size = size.map(|v| v as f32);
         self.prepare_lines(ink, size[0])?;
-        let tilt = match (&self.look, &self.song) {
-            (Some((_, look)), Some(song)) => look.tilt(song.time),
-            _ => None,
-        };
-        if tilt.is_some() && self.sheet.is_none() {
-            self.sheet = Some(ink.sheet(sheet_size)?);
-        }
         let draw = || {
             if let (Some((_, look)), Some(song)) = (&self.look, &self.song) {
                 look.draw(&Frame {
@@ -369,12 +374,7 @@ impl LyricsLayer {
                 });
             }
         };
-        match (tilt, &self.sheet) {
-            (Some(degrees), Some(sheet)) => {
-                ink.paint_tilted(&self.canvas, origin, sheet, degrees, draw)?;
-            }
-            _ => ink.paint(&self.canvas, origin, draw)?,
-        }
+        ink.paint(&self.canvas, origin, draw)?;
         stage.paint(&tools.gpu, &self.canvas)?;
         self.blank = self.visits.is_empty();
         Ok(())
@@ -415,19 +415,21 @@ impl LyricsLayer {
     }
 }
 
-/// The current line and the one it is replacing, oldest first.
-fn visits(lines: &[Line], time: f32, layout: &Layout) -> Vec<Visit> {
-    // Never before the previous line starts, or fast lines would pile up.
-    let appears = |i: usize| {
-        let earliest = if i == 0 {
-            f32::NEG_INFINITY
-        } else {
-            lines[i - 1].start
-        };
-        (lines[i].start - layout.lead).max(earliest)
+/// When a line comes up: `lead` seconds before it is sung, but never before the previous one
+/// starts, or fast lines would pile up.
+fn appears(lines: &[Line], line: usize, lead: f32) -> f32 {
+    let earliest = match line.checked_sub(1) {
+        Some(before) => lines[before].start,
+        None => f32::NEG_INFINITY,
     };
+    (lines[line].start - lead).max(earliest)
+}
+
+/// The current line and those it is replacing, oldest first.
+fn visits(lines: &[Line], time: f32, layout: &Layout) -> Vec<Visit> {
+    let appears = |i: usize| appears(lines, i, layout.lead);
     let current = (0..lines.len()).take_while(|&i| appears(i) <= time).count();
-    (current.saturating_sub(2)..current)
+    (current.saturating_sub(layout.most_lines)..current)
         .filter_map(|line| {
             let replaced = if line + 1 < lines.len() {
                 appears(line + 1)
@@ -459,25 +461,6 @@ fn progress(word: &Word, time: f32) -> f32 {
     } else {
         ((time - word.start) / (word.end - word.start)).max(0.0)
     }
-}
-
-/// Size and upward hop of a word, `since` seconds after it is sung: a springy overshoot.
-fn pop(since: f32) -> (f32, f32) {
-    if since <= 0.0 {
-        return (WAITING_SCALE, 0.0);
-    }
-    let spring = 1.0 - (-13.0 * since).exp() * (17.0 * since).cos();
-    let hop = (-9.0 * since).exp() * (17.0 * since).sin().max(0.0);
-    (
-        WAITING_SCALE + (1.0 - WAITING_SCALE) * spring + 0.1 * hop,
-        0.14 * hop,
-    )
-}
-
-/// Lights up in the album's color while a word is sung, then cools to white.
-fn sung_color(word: &Word, time: f32, accent: Rgb) -> Rgb {
-    let warm = smooth((time - word.start) / 0.06) * (1.0 - smooth((time - word.end) / COOL_TIME));
-    mix(WHITE, accent, warm)
 }
 
 /// Album colors arrive as linear light; the screen wants them gamma-encoded.
@@ -583,17 +566,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn words_overshoot_then_settle_at_full_size() {
-        assert_eq!(pop(-1.0), (WAITING_SCALE, 0.0));
-        let peak = (0..60)
-            .map(|ms10| pop(ms10 as f32 / 100.0).0)
-            .fold(0.0, f32::max);
-        assert!((1.03..1.12).contains(&peak), "{peak}");
-        let (scale, hop) = pop(1.5);
-        assert!((scale - 1.0).abs() < 0.001 && hop < 0.001);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD, core::
 use super::{
     Font, Frame, Ink, Layout, Look, Placed, WHITE,
     letters::{self, Letter, lit},
+    rows::{Row, rows},
     smooth,
     stack::{self, LEAD, SHADOW, Spring},
 };
@@ -93,38 +94,6 @@ impl Look for SlotMachine {
     }
 }
 
-/// A row that has come up.
-struct Row<'a> {
-    words: &'a [Placed],
-    /// The number of the key word, if it is in this row.
-    key: Option<usize>,
-    level: f32,
-}
-
-/// All rows of the lines on screen that have come up, oldest first.
-fn rows<'a>(frame: &Frame<'a>) -> Vec<Row<'a>> {
-    let mut rows = Vec::new();
-    for visit in frame.visits {
-        let Some(block) = frame.blocks.get(&visit.line) else {
-            continue;
-        };
-        let level = frame.level * smooth(visit.left / stack::FADE);
-        let mut first = 0;
-        for words in block.words.chunk_by(|a, b| a.row == b.row) {
-            if words[0].start - LEAD <= frame.time {
-                let key = block.key.and_then(|key| key.checked_sub(first));
-                rows.push(Row {
-                    words,
-                    key: key.filter(|key| *key < words.len()),
-                    level,
-                });
-            }
-            first += words.len();
-        }
-    }
-    rows
-}
-
 /// When a letter starts to drop in.
 fn drops_at(word: &Placed, letter: usize) -> f32 {
     word.start - LEAD + letter as f32 * LETTER_DELAY
@@ -169,6 +138,7 @@ impl SlotMachine {
                     0.0
                 };
                 Letter {
+                    scale: 1.0,
                     y: em * (DEPTH * falling * falling - above),
                     alpha: strength * (since / LETTER_FADE).clamp(0.0, 1.0) * (1.0 - falling),
                     blur: BLUR * em * (1.0 - smooth(since / (2.0 * LETTER_FADE)) + falling),

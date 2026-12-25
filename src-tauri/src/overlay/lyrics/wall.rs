@@ -1,30 +1,47 @@
-//! The whole song on a tilted wall that floats up line by line.
+//! The song as a wall of capitals that keeps rising. Lines stand left, right or spread out, thin
+//! until each letter is sung.
 
-use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_BOLD, core::Result};
+use windows::{
+    Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_EXTRA_BOLD, DWRITE_FONT_WEIGHT_LIGHT},
+    core::Result,
+};
 
-use super::{CROSSFADE, Font, Frame, Ink, Layout, Look, pop, smooth, sung_color};
+use super::{
+    Block, Font, Frame, Ink, Layout, Line, Look, Placed, WHITE, appears,
+    letters::{self, Letter},
+    scatter, smooth,
+    stack::{self, LEAD, SHADOW},
+};
 
-const FONT_SIZE: f32 = 32.0;
-/// Opacity of lines already sung, and of those to come.
-const SUNG_ALPHA: f32 = 0.4;
-const WAITING_ALPHA: f32 = 0.24;
-/// How long the wall takes to rise by one line.
-const RISE_TIME: f32 = 0.6;
-/// Gap between lines, relative to the font size.
-const LINE_GAP: f32 = 0.3;
-/// The wall turns gently between these angles, in degrees.
-const TILT: f32 = 32.0;
-const SWAY: f32 = 2.5;
+const FONT_SIZE: f32 = 44.0;
+/// Width of the wall, relative to the font size.
+const WIDTH: f32 = 17.0;
+const LINE: f32 = 1.12;
+/// Every few lines, there is a gap this high.
+const GROUP: usize = 3;
+const GROUP_GAP: f32 = 0.95;
+/// Lines further than this from the middle fade out.
+const REACH: f32 = 4.3;
+const FADE_LENGTH: f32 = 1.3;
+
+/// Lines yet to be sung.
+const WAITING_ALPHA: f32 = 0.66;
+/// New letters are this much larger for a moment.
+const LARGER: f32 = 0.32;
+const SHRINK_TIME: f32 = 0.2;
 
 pub struct Wall {
     font: Font,
+    thin: Font,
 }
 
 impl Wall {
     pub fn new(ink: &Ink, scale: f32) -> Result<Self> {
         let families = ["Segoe UI Variable Display", "Segoe UI"];
+        let size = FONT_SIZE * scale;
         Ok(Self {
-            font: ink.font(&families, DWRITE_FONT_WEIGHT_BOLD, FONT_SIZE * scale)?,
+            font: ink.font(&families, DWRITE_FONT_WEIGHT_EXTRA_BOLD, size)?,
+            thin: ink.font(&families, DWRITE_FONT_WEIGHT_LIGHT, size)?,
         })
     }
 }
@@ -34,97 +51,188 @@ impl Look for Wall {
         &self.font
     }
 
+    fn second_font(&self, _last: bool) -> Option<&Font> {
+        Some(&self.thin)
+    }
+
     fn layout(&self) -> Layout {
-        // Enough lines to fill a 4K screen without scaling, where more of them fit.
         // Stays up through short pauses: a wall that keeps vanishing would be restless.
         Layout {
-            max_width: 0.56,
+            max_width: 0.7,
+            max_ems: WIDTH,
+            row_gap: 0.86,
             centered: false,
-            earlier: 6,
-            later: 6,
+            earlier: 4,
+            later: 4,
             linger: 5.0,
+            whole_words: true,
             ..Layout::default()
         }
     }
 
-    fn tilt(&self, time: f32) -> Option<f32> {
-        Some(TILT + SWAY * (0.4 * time).sin())
+    fn fills_screen(&self) -> bool {
+        true
+    }
+
+    fn written(&self, word: &str) -> String {
+        word.to_uppercase()
     }
 
     fn draw(&self, frame: &Frame) {
-        let Some(visit) = frame.visits.last() else {
+        let Some(line) = frame.visits.last().map(|visit| visit.line) else {
             return;
         };
-        let Some(current) = frame.blocks.get(&visit.line) else {
-            return;
-        };
-        let gap = LINE_GAP * self.font.size;
-        // Fast lines leave less time: the rise must finish before the next one starts.
-        let time_as_current = visit.age + visit.left - CROSSFADE;
-        let rise = smooth(visit.age / time_as_current.clamp(0.01, RISE_TIME));
-        // Distances are measured from the top of the current line.
-        let before = visit.line.checked_sub(1).and_then(|i| frame.blocks.get(&i));
-        let here = current.height / 2.0;
-        let there = before.map_or(here, |b| -gap - b.height / 2.0);
-        let origin = frame.size[1] / 2.0 - (there + (here - there) * rise);
+        let rise = risen(frame.lines, line, frame.time) * self.distance(frame, line);
 
-        let mut top = origin;
-        for line in (0..visit.line).rev() {
-            let Some(block) = frame.blocks.get(&line) else {
-                break;
-            };
-            top -= gap + block.height;
-            // The line just sung dims as the next one takes over.
-            let share = if line + 1 == visit.line { rise } else { 1.0 };
-            self.draw_line(frame, line, top, 1.0 + (SUNG_ALPHA - 1.0) * share);
+        let middle = frame.size[1] / 2.0 - rise;
+        self.draw_line(frame, line, middle);
+        let mut y = middle;
+        for i in (0..line).rev().take_while(|i| frame.blocks.contains_key(i)) {
+            y -= self.distance(frame, i);
+            self.draw_line(frame, i, y);
         }
-        let mut top = origin;
-        for line in visit.line..frame.lines.len() {
-            let Some(block) = frame.blocks.get(&line) else {
+        let mut y = middle;
+        for i in line + 1..frame.lines.len() {
+            if !frame.blocks.contains_key(&i) {
                 break;
-            };
-            self.draw_line(frame, line, top, 1.0);
-            top += block.height + gap;
+            }
+            y += self.distance(frame, i - 1);
+            self.draw_line(frame, i, y);
         }
     }
 }
 
 impl Wall {
-    /// `sung_alpha` is the opacity of words that have been sung.
-    fn draw_line(&self, frame: &Frame, line: usize, top: f32, sung_alpha: f32) {
-        let block = &frame.blocks[&line];
-        let half = frame.size[1] / 2.0;
-        // Lines dissolve toward the top and bottom, before the wall's near side, which looks
-        // larger, would be cut off.
-        let from_middle = (top + block.height / 2.0 - half).abs() / half;
-        let alpha = frame.presence() * smooth((0.78 - from_middle) * 2.8);
+    /// From the middle of a line to the middle of the next one.
+    fn distance(&self, frame: &Frame, line: usize) -> f32 {
+        let em = self.font.size;
+        let height = |line: usize| frame.blocks.get(&line).map_or(0.0, |block| block.height);
+        let gap = if line % GROUP == GROUP - 1 {
+            GROUP_GAP * em
+        } else {
+            0.0
+        };
+        ((height(line) + height(line + 1)) / 2.0).max(LINE * em) + gap
+    }
+
+    fn draw_line(&self, frame: &Frame, line: usize, middle: f32) {
+        let em = self.font.size;
+        let away = (middle - frame.size[1] / 2.0).abs() / em;
+        let alpha = frame.presence() * smooth((REACH - away) / FADE_LENGTH);
         if alpha <= 0.0 {
             return;
         }
-        let left = frame.size[0] * 0.23;
-        let accent = frame.accents[line % 2];
-        let drawn: Vec<_> = frame.lines[line]
-            .words
-            .iter()
-            .zip(&block.words)
-            .map(|(word, placed)| {
-                let since = frame.time - word.start;
-                let lit = WAITING_ALPHA + (sung_alpha - WAITING_ALPHA) * smooth(since / 0.08);
-                let (scale, _) = pop(since);
-                (
-                    word,
-                    &placed.sprite,
-                    placed.at(left, top, scale),
-                    alpha * lit,
-                )
-            })
-            .collect();
-        for (_, sprite, pose, alpha) in &drawn {
-            frame.ink.draw_shadow(sprite, *pose, *alpha);
+        let block = &frame.blocks[&line];
+        let width = (WIDTH * em).min(frame.size[0] * self.layout().max_width);
+        let left = (frame.size[0] - width) / 2.0;
+        for shadow in [true, false] {
+            for row in block.words.chunk_by(|a, b| a.row == b.row) {
+                let shifts = shifts(row, width, scatter(line, 9), block);
+                for (word, shift) in row.iter().zip(shifts) {
+                    let at = [
+                        left + word.x + shift + word.sprite.width / 2.0,
+                        middle - block.height / 2.0 + word.y + word.sprite.height / 2.0,
+                    ];
+                    draw_word(frame, word, at, alpha, shadow);
+                }
+            }
         }
-        for (word, sprite, pose, alpha) in &drawn {
-            let color = sung_color(word, frame.time, accent);
-            frame.ink.draw_text(sprite, *pose, color, *alpha);
+    }
+}
+
+/// How far the wall has moved from this line on to the next, from 0 to 1. It rises steadily, in
+/// exactly the time from one line coming up to the next.
+fn risen(lines: &[Line], line: usize, time: f32) -> f32 {
+    let comes_up = |line: usize| appears(lines, line, super::LEAD);
+    let here = comes_up(line);
+    let next = if line + 1 < lines.len() {
+        comes_up(line + 1)
+    } else {
+        lines[line].end
+    };
+    ((time - here) / (next - here).max(0.1)).clamp(0.0, 1.0)
+}
+
+/// How far to move each word of a row, to put the row left, right or spread it out.
+fn shifts(row: &[Placed], width: f32, chance: f32, block: &Block) -> Vec<f32> {
+    let last = &row[row.len() - 1];
+    let ends = |word: &Placed| word.x + word.sprite.width;
+    let room = (width - ends(last).max(ends(&row[0]))).max(0.0);
+    let fits_one_row = last.row == 0 && block.words.len() == row.len();
+    if chance < 0.35 {
+        vec![0.0; row.len()]
+    } else if chance < 0.6 || row.len() < 3 || !fits_one_row || ends(last) < ends(&row[0]) {
+        vec![room; row.len()]
+    } else {
+        let gap = room / (row.len() - 1) as f32;
+        (0..row.len()).map(|i| i as f32 * gap).collect()
+    }
+}
+
+fn draw_word(frame: &Frame, word: &Placed, at: [f32; 2], alpha: f32, shadow: bool) {
+    let since =
+        |letter: usize| frame.time - (word.start - LEAD / 2.0) - letter as f32 * word.letter_time();
+    let strength = alpha * if shadow { SHADOW } else { 1.0 };
+    let sprite = &word.sprite;
+    let count = sprite.letters.len();
+    let sung = (0..count).take_while(|i| since(*i) >= 0.0).count();
+    if sung > 0 {
+        let letter = |i: usize, _| Letter {
+            y: 0.0,
+            scale: 1.0 + LARGER * (1.0 - smooth(since(i) / SHRINK_TIME)),
+            alpha: if i < sung { strength } else { 0.0 },
+            blur: 0.0,
+        };
+        let color: Option<&dyn Fn(f32) -> _> = if shadow { None } else { Some(&|_| WHITE) };
+        let place = |[x, y]: [f32; 2]| [at[0] + x, at[1] + y];
+        letters::draw(frame.stage, sprite, letter, color, place);
+    }
+    let Some(thin) = word.second.as_ref().filter(|_| sung < count) else {
+        return;
+    };
+    // The thin letters are narrower, so they are spread to stand where the thick ones will.
+    let stretch = sprite.width / thin.width.max(1.0);
+    let from = sung
+        .checked_sub(1)
+        .map_or(0.0, |i| thin.letters[i.min(thin.letters.len() - 1)]);
+    let place = |[x, y]: [f32; 2]| [at[0] + stretch * x, at[1] + y];
+    let strength = strength * WAITING_ALPHA;
+    if shadow {
+        frame
+            .stage
+            .shadow_part(thin, [from, 1.0], |_| strength, place);
+    } else {
+        let tone = |_| super::stage::Tone::new(stack::tint(frame.accents[0]), strength);
+        frame.stage.text_part(thin, [from, 1.0], tone, place);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::lyrics::visits;
+
+    #[test]
+    fn rises_without_jumps_as_lines_change() {
+        let line = |start: f32| Line {
+            start,
+            end: start + 0.5,
+            words: Vec::new(),
+        };
+        // Slow, fast, and faster than a line's lead.
+        let lines = [1.0, 4.0, 5.0, 5.2, 5.4, 9.0].map(line);
+        let layout = Layout {
+            linger: 5.0,
+            ..Layout::default()
+        };
+        let height = |ms: i32| {
+            let time = ms as f32 / 1000.0;
+            let line = visits(&lines, time, &layout).last().unwrap().line;
+            line as f32 + risen(&lines, line, time)
+        };
+        for ms in 700..8900 {
+            let step = height(ms + 1) - height(ms);
+            assert!((0.0..0.02).contains(&step), "{step} at {ms} ms");
         }
     }
 }

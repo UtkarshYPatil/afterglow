@@ -6,7 +6,9 @@ use windows::{Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD, core::
 use super::{
     Font, Frame, Ink, Layout, Look, Placed, WHITE,
     letters::gold,
-    mix, scatter, smooth,
+    mix,
+    rows::{Row, rows},
+    scatter, smooth,
     stack::{self, LEAD, SHADOW, SLIDE},
     stage::Tone,
 };
@@ -76,41 +78,29 @@ impl Look for Silk {
     }
 
     fn draw(&self, frame: &Frame) {
-        let mut rows = Vec::new();
-        for visit in frame.visits {
-            let Some(block) = frame.blocks.get(&visit.line) else {
-                continue;
-            };
-            let level = frame.level * smooth(visit.left / stack::FADE);
-            let mut first = 0;
-            for words in block.words.chunk_by(|a, b| a.row == b.row) {
-                if words[0].start - LEAD <= frame.time {
-                    rows.push((words, block.width / 2.0, visit.line, first, level));
-                }
-                first += words.len();
-            }
-        }
+        let rows = rows(frame);
         for shadow in [true, false] {
-            for (i, (words, middle, line, first, level)) in rows.iter().enumerate() {
-                let moved = |row: &[Placed]| frame.time - (row[0].start - LEAD) - WAIT;
-                let old_level = i.checked_sub(1).map_or(0.0, |old| rows[old].4);
-                let up = height_reached(moved(words), old_level / frame.level);
+            for (i, row) in rows.iter().enumerate() {
+                let moved = |row: &Row| row.since(frame.time) - WAIT;
+                let old_level = i.checked_sub(1).map_or(0.0, |old| rows[old].level);
+                let up = height_reached(moved(row), old_level / frame.level);
                 let leaving = rows
                     .get(i + 1)
-                    .map_or(0.0, |next| smooth(moved(next.0) / LEAVE_TIME));
+                    .map_or(0.0, |next| smooth(moved(next) / LEAVE_TIME));
                 if leaving >= 1.0 {
                     continue;
                 }
-                let row = Row {
+                let place = RowPlace {
                     y: frame.size[1] / 2.0
                         + self.font.size * ((1.0 - up) * ROW - leaving * LEAVE_HEIGHT),
-                    shift: frame.size[0] / 2.0 - middle,
+                    shift: frame.size[0] / 2.0 - row.middle,
                     leaving,
-                    level: *level,
+                    level: row.level,
                 };
-                for (number, word) in words.iter().enumerate() {
+                for (number, word) in row.words.iter().enumerate() {
                     if word.start - LEAD <= frame.time {
-                        self.draw_word(frame, &row, word, [*line, first + number], shadow);
+                        let id = [row.line, row.first + number];
+                        self.draw_word(frame, &place, word, id, shadow);
                     }
                 }
             }
@@ -124,7 +114,7 @@ fn height_reached(since: f32, old_level: f32) -> f32 {
     1.0 - (1.0 - SLIDE.at(since)) * old_level.clamp(0.0, 1.0)
 }
 
-struct Row {
+struct RowPlace {
     y: f32,
     shift: f32,
     /// From 0 to 1 as it goes.
@@ -133,7 +123,14 @@ struct Row {
 }
 
 impl Silk {
-    fn draw_word(&self, frame: &Frame, row: &Row, word: &Placed, id: [usize; 2], shadow: bool) {
+    fn draw_word(
+        &self,
+        frame: &Frame,
+        row: &RowPlace,
+        word: &Placed,
+        id: [usize; 2],
+        shadow: bool,
+    ) {
         let em = self.font.size;
         let own = |n: usize| 2.0 * scatter(id[0], 4 * id[1] + n) - 1.0;
         let (sin, cos) = (own(0) * TILT).sin_cos();

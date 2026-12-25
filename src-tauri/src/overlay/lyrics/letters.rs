@@ -6,11 +6,15 @@ use super::{Rgb, Sprite, Stage, mix, smooth, stage::Tone};
 const GOLD: Rgb = [1.0, 0.78, 0.3];
 /// How wide that light is, as a share of the word.
 const LIGHT_WIDTH: f32 = 0.45;
+/// Where letters stand, below the middle of their row, as a share of its height.
+const FOOT: f32 = 0.31;
 
 /// Where a letter is on its way, in pixels, and how it looks.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Letter {
     pub y: f32,
+    /// Around its own middle, standing on the line.
+    pub scale: f32,
     pub alpha: f32,
     pub blur: f32,
 }
@@ -33,15 +37,23 @@ pub fn draw(
     let mut from = 0.0;
     // Neighbors that look alike are drawn as one, so a word at rest is a single shape.
     for alike in letters.chunk_by(|a, b| a.0 == b.0) {
-        let (Letter { y, alpha, blur }, to) = alike[alike.len() - 1];
+        let (letter, to) = alike[alike.len() - 1];
+        let Letter {
+            y,
+            scale,
+            alpha,
+            blur,
+        } = letter;
         let part = [from, to];
+        let middle = ((from + to) / 2.0 - 0.5) * sprite.width;
+        let foot = FOOT * sprite.height;
         from = to;
         if alpha <= 0.0 {
             continue;
         }
-        let place = |[x, height]: [f32; 2]| {
-            let [x, height] = place([x, height]);
-            [x, height + y]
+        let place = |[px, py]: [f32; 2]| {
+            let [x, down] = place([middle + scale * (px - middle), foot + scale * (py - foot)]);
+            [x, down + y]
         };
         match color {
             Some(color) => {

@@ -177,9 +177,11 @@ mod tests {
                 ..Settings::default()
             }
         );
-        // Ship took Kinetic's place.
+        // Ship took Kinetic's place, and Codestyle Typewriter's.
         fs::write(&file, r#"{"style": "kinetic"}"#).unwrap();
         assert_eq!(Store::open(file.clone()).get().style, Style::Ship);
+        fs::write(&file, r#"{"style": "typewriter"}"#).unwrap();
+        assert_eq!(Store::open(file.clone()).get().style, Style::Codestyle);
         fs::remove_file(file).unwrap();
     }
 

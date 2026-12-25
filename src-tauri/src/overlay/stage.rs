@@ -16,8 +16,8 @@ use super::{
 
 const SHADER: &str = include_str!("stage.hlsl");
 /// Every shape is a grid of small patches, so it bends smoothly.
-const COLUMNS: usize = 16;
-const ROWS: usize = 6;
+const COLUMNS: usize = 12;
+const ROWS: usize = 4;
 const CORNERS: usize = (COLUMNS + 1) * (ROWS + 1);
 /// How far blur spreads ink, relative to its strength. The samples in the shader end there.
 const BLUR_REACH: f32 = 1.5;
@@ -235,6 +235,38 @@ impl Stage {
         });
     }
 
+    /// Draws a line through these points. Its edges fade over `softness` pixels.
+    pub fn line(&self, points: &[[f32; 2]], width: f32, softness: f32, rgb: Rgb, alpha: f32) {
+        let color = Tone::new(rgb, alpha).premultiplied();
+        let outer = (width + softness) / 2.0 + 1.0;
+        // Pieces share their ends, so that they join up.
+        for start in (0..points.len().saturating_sub(1)).step_by(COLUMNS) {
+            let piece = &points[start..points.len().min(start + COLUMNS + 1)];
+            self.add(None, |[across, down]| {
+                let along = across * (piece.len() - 1) as f32;
+                let from = start + (along as usize).min(piece.len() - 2);
+                let share = along - (from - start) as f32;
+                // Between its neighbors, so that pieces meet at the same angle.
+                let [before, after] = [
+                    direction(points, from as isize - 1, from + 1),
+                    direction(points, from as isize, from + 2),
+                ];
+                let [dx, dy] = blend(before, after, share);
+                let length = dx.hypot(dy).max(f32::EPSILON);
+                let [x, y] = blend(points[from], points[from + 1], share);
+                let aside = (2.0 * down - 1.0) * outer;
+                Corner {
+                    position: [x - dy / length * aside, y + dx / length * aside],
+                    at: [0.0, aside],
+                    color,
+                    part: [0.0; 2],
+                    // Endless along the line: only its sides are soft.
+                    shape: [f32::MAX, width / 2.0, softness.max(1.0)],
+                }
+            });
+        }
+    }
+
     /// Adds a shape whose corners depend on how far across and down they are.
     fn add(&self, picture: Option<&ID3D11ShaderResourceView>, corner: impl Fn([f32; 2]) -> Corner) {
         let mut queue = self.queue.borrow_mut();
@@ -339,6 +371,19 @@ impl Queue {
         }
         Ok(buffer)
     }
+}
+
+/// From one of these points to another, as far as they exist.
+fn direction(points: &[[f32; 2]], from: isize, to: usize) -> [f32; 2] {
+    let (from, to) = (
+        points[from.max(0) as usize],
+        points[to.min(points.len() - 1)],
+    );
+    [to[0] - from[0], to[1] - from[1]]
+}
+
+fn blend(from: [f32; 2], to: [f32; 2], share: f32) -> [f32; 2] {
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * share)
 }
 
 /// Two triangles for each patch of the grid, the same for every shape.

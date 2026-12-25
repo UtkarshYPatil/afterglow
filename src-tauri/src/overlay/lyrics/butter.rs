@@ -165,12 +165,14 @@ impl Butter {
             let since = since - letter as f32 * LETTER_DELAY;
             if since > RISE_TIME && staying >= 1.0 {
                 return Letter {
+                    scale: 1.0,
                     y: 0.0,
                     alpha: strength,
                     blur: 0.0,
                 };
             }
             Letter {
+                scale: 1.0,
                 y: DEPTH * em * (1.0 - RISE.at(since)),
                 alpha: strength * (since / LETTER_FADE).clamp(0.0, 1.0),
                 blur: BLUR * em * (1.0 - smooth(since / (1.5 * LETTER_FADE)) + 1.0 - staying),

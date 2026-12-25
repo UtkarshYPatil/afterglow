@@ -24,7 +24,7 @@ const MODES: [(Mode, &str); 4] = [
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-const STYLES: [(Style, &str); 11] = [
+const STYLES: [(Style, &str); 14] = [
     (Style::Ship, "Ship"),
     (Style::Fisheye, "Fisheye"),
     (Style::Visual, "Visual"),
@@ -32,10 +32,13 @@ const STYLES: [(Style, &str); 11] = [
     (Style::Butter, "Butter"),
     (Style::SlotMachine, "Slot machine"),
     (Style::Silk, "Silk"),
-    (Style::Typewriter, "Typewriter"),
-    (Style::Glass, "Minimal glass"),
+    (Style::Codestyle, "Codestyle"),
+    (Style::CodestyleVisual, "Codestyle visual"),
+    (Style::Wall, "Wall"),
     (Style::Constellation, "Constellation"),
-    (Style::Wall, "Floating wall"),
+    (Style::Branches, "Branches"),
+    (Style::Web, "Web"),
+    (Style::Glass, "Minimal glass"),
 ];
 
 /// What a menu entry does.

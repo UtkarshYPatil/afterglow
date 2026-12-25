@@ -9,6 +9,9 @@ use crate::lyrics::{Word, is_unspaced};
 pub const ICON_GAP: f32 = 0.12;
 /// Lines have a handful of icons. A hostile lyrics file could ask for far more.
 const MAX_ICONS: usize = 12;
+/// Longest time from one letter to the next, and how much of a word's time its letters may take.
+const LETTER_TIME: f32 = 0.045;
+const TYPING_SHARE: f32 = 0.85;
 /// Words with no more letters than this are little ones such as "in" and "the".
 const SHORT_WORD: usize = 3;
 /// Lines with fewer words have no key word.
@@ -34,13 +37,24 @@ pub struct Placed {
     pub row: usize,
     /// Beside the word, if the style has icons and there is one for it.
     pub icon: Option<Sprite>,
+    /// The same word in the style's second font, if it has one.
+    pub second: Option<Sprite>,
+    /// As the style writes it.
+    pub text: String,
     /// When it is sung.
     pub start: f32,
+    pub end: f32,
     /// Whether it is a little word such as "in".
     pub short: bool,
 }
 
 impl Placed {
+    /// Seconds from one letter to the next, for styles that show them one by one.
+    pub fn letter_time(&self) -> f32 {
+        let letters = self.sprite.letters.len() as f32;
+        ((self.end - self.start) * TYPING_SHARE / letters).clamp(0.0, LETTER_TIME)
+    }
+
     /// How far the word reaches on both sides, with its icon.
     pub fn edges(&self) -> [f32; 2] {
         let icon = self.icon.as_ref().map_or(0.0, |icon| icon.width);
@@ -67,9 +81,18 @@ impl Block {
             words
         };
         let key = key_word(words);
-        let sprites = words
+        let texts: Vec<String> = words.iter().map(|w| look.written(&w.text)).collect();
+        let sprites = texts
             .iter()
-            .map(|w| ink.sprite(&w.text, font))
+            .map(|text| ink.sprite(text, font))
+            .collect::<Result<Vec<_>>>()?;
+        let seconds = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let font = look.second_font(i + 1 == texts.len());
+                font.map(|font| ink.sprite(text, font)).transpose()
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut icons_left = MAX_ICONS;
         let icons = words
@@ -108,19 +131,24 @@ impl Block {
         let row_height = sprites.iter().map(|s| s.height).fold(0.0, f32::max) * layout.row_gap;
         let words = sprites
             .into_iter()
-            .zip(icons)
+            .zip(icons.into_iter().zip(seconds))
             .zip(positions.into_iter().zip(indents))
-            .zip(words)
+            .zip(words.iter().zip(texts))
             // Whole pixels keep text crisp while it rests.
-            .map(|(((sprite, icon), ((x, row), indent)), word)| Placed {
-                sprite,
-                x: (x + indent).round(),
-                y: (row as f32 * row_height).round(),
-                row,
-                icon,
-                start: word.start,
-                short: is_short(&word.text),
-            })
+            .map(
+                |(((sprite, (icon, second)), ((x, row), indent)), (word, text))| Placed {
+                    sprite,
+                    x: (x + indent).round(),
+                    y: (row as f32 * row_height).round(),
+                    row,
+                    icon,
+                    second,
+                    text,
+                    start: word.start,
+                    end: word.end,
+                    short: is_short(&word.text),
+                },
+            )
             .collect();
         Ok(Self {
             words,
@@ -231,7 +259,7 @@ fn arrange(
 }
 
 /// Hebrew, Arabic and related scripts.
-fn is_rtl(c: char) -> bool {
+pub fn is_rtl(c: char) -> bool {
     matches!(c, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
 }
 
