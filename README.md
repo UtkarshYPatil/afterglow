@@ -31,7 +31,7 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 
 ## Design
 
-- **Music only.** Any app in Windows' media controls counts, except known browsers and video apps (`sources.rs`). Windows' own "music or video" label can't be trusted: browsers label everything as music.
+- **Music only.** Any app in Windows' media controls counts, except known browsers and video apps (`sources.rs`). YouTube Music installed as an app from a browser counts; browser tabs never do. Windows' own "music or video" label can't be trusted: browsers label everything as music.
 - **Native overlay.** Edge glow and lyrics are drawn in Rust with Direct3D and Direct2D, in one click-through window per monitor. No browser engine runs during normal use.
 - **Lyrics from [LRCLIB](https://lrclib.net).** Each new song's title, artist, album and length are sent there. Lyrics that are found are saved on this PC, so that song isn't asked for again; without a match, it is asked for again after a restart. Many songs have word timing; for the rest, word times are estimated from line timing. Some uploads have a dash in place of every explicit word; `gaps.rs` puts those words back from the full text in the same file.
 - **Styles draw from the song position alone** (`overlay/lyrics/`), so seeking or changing the delay can't leave an animation out of step. A new style is one file plus an entry in `Style` and the tray menu.
@@ -56,7 +56,7 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 - **Apple Music, position:** reports whole seconds only, about once a second. Word-synced lyrics need the app's own clock, nudged toward these reports.
 - **Apple Music, metadata:** sends "Artist — Album" as the artist, and shows messages like "Connecting…" as a song title with no artist.
 
-- **YouTube Music as an installed app:** works, and reports itself as `music.youtube.com-…!App`. It sends no album name.
+- **YouTube Music as an installed app:** works, and reports itself as `music.youtube.com-…!App` from Edge and as `Chrome._crx_cinhi…` or `Brave._crx_cinhi…` from other Chromium browsers. It often sends no album name.
 
 ## Files it keeps
 

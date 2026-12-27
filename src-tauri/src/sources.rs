@@ -56,7 +56,16 @@ pub fn is_music(app_id: &str, labeled_video: bool) -> bool {
     !labeled_video
         && !id.is_empty()
         && !is_mozilla_hash(&id)
-        && !NOT_MUSIC.iter().any(|name| id.contains(name))
+        && (is_youtube_music_app(&id) || !NOT_MUSIC.iter().any(|name| id.contains(name)))
+}
+
+/// YouTube Music installed as an app from Chrome, Brave and the like, whose IDs also name the
+/// browser: "Brave._crx_cinhimbnkkghhklpknlkffjgod". The letters come from the site's address, so
+/// they are the same in every browser, but Chromium cuts out as many in the middle as it must to
+/// keep the ID short. Only these ends always stay.
+fn is_youtube_music_app(id: &str) -> bool {
+    id.split('.')
+        .any(|part| part.starts_with("_crx_cinhi") && part.ends_with("knlkffjgod"))
 }
 
 /// Firefox and its forks identify themselves with a 16-digit hash of their install path.
@@ -102,6 +111,33 @@ mod tests {
             "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo",
             "4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App",
             "com.squirrel.Discord.Discord",
+        ] {
+            assert!(!is_music(app, false), "{app} should be ignored");
+        }
+    }
+
+    #[test]
+    fn accepts_youtube_music_installed_from_any_chromium_browser() {
+        for app in [
+            "Brave._crx_cinhimbnkkghhklpknlkffjgod",
+            "Chrome._crx_cinhimbnkkghhklpknlkffjgod",
+            "Chrome._crx_cinhiknlkffjgod.UserData.Profile1",
+        ] {
+            assert!(is_music(app, false), "{app} should be music");
+            assert!(
+                !is_music(app, true),
+                "{app} playing video should be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_other_sites_installed_from_a_browser() {
+        for app in [
+            // YouTube itself
+            "Brave._crx_agimnkijcamfeangaknmldooml",
+            "Chrome._crx_agimnaknmldooml.UserData.Profile1",
+            "Chrome._crx_mkkdapkpfjpdbni.UserData.Profile1",
         ] {
             assert!(!is_music(app, false), "{app} should be ignored");
         }
