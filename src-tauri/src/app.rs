@@ -5,6 +5,8 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+use image::RgbImage;
+
 use crate::{
     lyrics::Lookup,
     media::{Event, Track},
@@ -73,7 +75,11 @@ impl App {
     pub fn handle(&self, event: Event) {
         match event {
             Event::Track(track) => self.new_track(track),
-            Event::Art(art) => self.overlay.set_colors(cover_colors(art)),
+            Event::Art(art) => {
+                let (colors, picture) = read_cover(art).unzip();
+                self.overlay
+                    .set_cover(colors.unwrap_or(palette::DEFAULT), picture);
+            }
             Event::Clock(clock) => {
                 self.overlay.set_clock(&clock);
                 // Until the length is known, lyrics could be for a different recording.
@@ -141,12 +147,9 @@ fn delays(settings: &Settings, track: Option<&Track>) -> Delays {
     }
 }
 
-fn cover_colors(art: Option<Vec<u8>>) -> [palette::Color; 2] {
-    let Some(bytes) = art else {
-        return palette::DEFAULT;
-    };
-    palette::from_cover(&bytes).unwrap_or_else(|e| {
-        eprintln!("could not read the album cover: {e}");
-        palette::DEFAULT
-    })
+/// The colors of an album cover, and the cover itself. None without one that can be read.
+fn read_cover(art: Option<Vec<u8>>) -> Option<([palette::Color; 2], RgbImage)> {
+    palette::from_cover(&art?)
+        .inspect_err(|e| eprintln!("could not read the album cover: {e}"))
+        .ok()
 }

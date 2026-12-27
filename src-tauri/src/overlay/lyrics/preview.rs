@@ -2,7 +2,7 @@
 
 use std::{env, fs, path::Path};
 
-use image::{Rgba, RgbaImage, imageops};
+use image::{Rgb as Pixel, RgbImage, Rgba, RgbaImage, imageops};
 use windows::Win32::Graphics::Direct3D11::*;
 
 use super::*;
@@ -17,7 +17,7 @@ const CELL: [u32; 2] = [330, 206];
 const BLUE: [f32; 3] = [28.0, 80.0, 125.0];
 const COLORS: [Color; 2] = [[0.05, 0.25, 0.75], [0.8, 0.1, 0.3]];
 
-const STYLES: [Style; 17] = [
+const STYLES: [Style; 18] = [
     Style::Ship,
     Style::Fisheye,
     Style::Visual,
@@ -35,6 +35,7 @@ const STYLES: [Style; 17] = [
     Style::Record,
     Style::MagneticRose,
     Style::Glass,
+    Style::Pill,
 ];
 
 /// Lines of (word, seconds until the next one).
@@ -104,6 +105,18 @@ fn song() -> Arc<Lyrics> {
     })
 }
 
+/// A sun over the sea.
+fn cover() -> Arc<RgbImage> {
+    Arc::new(RgbImage::from_fn(160, 160, |x, y| {
+        let from_sun = (x as f32 - 80.0).hypot(y as f32 - 70.0);
+        Pixel(match (from_sun < 34.0, y > 100) {
+            (true, _) => [255, 214, 90],
+            (_, true) => [24, 60, 110],
+            _ => [240, 110 + (y / 2) as u8, 90],
+        })
+    }))
+}
+
 /// PREVIEW="1.3 2.0" looks closer at part of the song, and STYLES="silk butter" draws only those.
 #[test]
 #[ignore = "writes pictures to target/previews"]
@@ -116,7 +129,7 @@ fn draws_every_style() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
     fs::create_dir_all(&folder).unwrap();
     let tools = Tools::new().unwrap();
-    let lyrics = song();
+    let (lyrics, cover) = (song(), cover());
     let wanted = env::var("STYLES").unwrap_or_default();
     for style in STYLES {
         let name = serde_json::to_string(&style).unwrap();
@@ -128,7 +141,12 @@ fn draws_every_style() {
         let mut layer = LyricsLayer::new(&tools, surface, [0.0; 2], 1.25).unwrap();
         let show = |layer: &mut LyricsLayer, time: f32, step: f32| {
             let lyrics = lyrics.clone();
-            let song = Song { lyrics, time };
+            let cover = Some(cover.clone());
+            let song = Song {
+                lyrics,
+                cover,
+                time,
+            };
             layer
                 .update(&tools.ink, Some((plain(style), song)), step)
                 .unwrap();
@@ -137,7 +155,8 @@ fn draws_every_style() {
         // Fade in first.
         (0..3).for_each(|_| show(&mut layer, range[0], 10.0));
         let fills_screen = layer.look.as_ref().is_some_and(|(_, l)| l.fills_screen());
-        let shown = if fills_screen { MIDDLE } else { 1.0 };
+        let in_middle = fills_screen && style != Style::Pill;
+        let shown = if in_middle { MIDDLE } else { 1.0 };
         let mut sheet = RgbaImage::new(COLUMNS * CELL[0], CELL[1] * FRAMES.div_ceil(COLUMNS));
         for i in 0..FRAMES {
             let share = i as f32 / (FRAMES - 1) as f32;
@@ -162,13 +181,18 @@ fn draws_every_style() {
 #[ignore = "prints how long each style takes to draw"]
 fn times_every_style() {
     let tools = Tools::new().unwrap();
-    let lyrics = song();
+    let (lyrics, cover) = (song(), cover());
     for style in STYLES {
         let surface = Surface::new(&tools.gpu, [0, 0], [2560, 1600]).unwrap();
         let mut layer = LyricsLayer::new(&tools, surface, [0.0; 2], 1.5).unwrap();
         let mut show = |time: f32| {
             let lyrics = lyrics.clone();
-            let song = Song { lyrics, time };
+            let cover = Some(cover.clone());
+            let song = Song {
+                lyrics,
+                cover,
+                time,
+            };
             layer
                 .update(&tools.ink, Some((plain(style), song)), 0.1)
                 .unwrap();

@@ -1,11 +1,11 @@
-//! Picks two glow colors from an album cover.
+//! Reads album covers, and picks two glow colors from them.
 
 use std::{
     f32::consts::{PI, TAU},
     io::Cursor,
 };
 
-use image::{ImageReader, ImageResult, Limits};
+use image::{ImageReader, ImageResult, Limits, RgbImage};
 
 /// Linear RGB, 0 to 1.
 pub type Color = [f32; 3];
@@ -16,6 +16,8 @@ pub const DEFAULT: [Color; 2] = [[0.20, 0.11, 1.0], [1.0, 0.19, 0.10]];
 const NEUTRAL: [Color; 2] = [[0.80, 0.78, 0.74], [0.42, 0.50, 0.62]];
 
 const SAMPLE_SIZE: u32 = 64;
+/// Large enough for showing covers on high-resolution screens.
+const PICTURE_SIZE: u32 = 160;
 const MAX_COVER_PIXELS_PER_SIDE: u32 = 8192;
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -33,18 +35,23 @@ const PARTNER_SHIFT: f32 = TAU / 9.0;
 const GLOW_LIGHTNESS: f32 = 0.66;
 const GLOW_CHROMA: (f32, f32) = (0.17, 0.26);
 
-pub fn from_cover(bytes: &[u8]) -> ImageResult<[Color; 2]> {
+/// The two colors, and the middle of the cover as a small square.
+pub fn from_cover(bytes: &[u8]) -> ImageResult<([Color; 2], RgbImage)> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_COVER_PIXELS_PER_SIDE);
     limits.max_image_height = Some(MAX_COVER_PIXELS_PER_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(limits);
-    let small = reader
-        .decode()?
-        .thumbnail_exact(SAMPLE_SIZE, SAMPLE_SIZE)
+    let cover = reader.decode()?;
+    let sample = cover.thumbnail_exact(SAMPLE_SIZE, SAMPLE_SIZE).to_rgb8();
+    let (width, height) = (cover.width(), cover.height());
+    let side = width.min(height);
+    let picture = cover
+        .crop_imm((width - side) / 2, (height - side) / 2, side, side)
+        .thumbnail_exact(PICTURE_SIZE, PICTURE_SIZE)
         .to_rgb8();
-    Ok(pick(small.pixels().map(|p| p.0)))
+    Ok((pick(sample.pixels().map(|p| p.0)), picture))
 }
 
 /// A color picked by the user, as "#rrggbb".
@@ -289,6 +296,18 @@ mod tests {
         for wrong in ["", "#", "ff0000", "#ff00", "#gg0000", "#+f0000", "#éé00"] {
             assert_eq!(from_hex(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn makes_wide_covers_square_without_squeezing_them() {
+        let wide = RgbImage::from_fn(320, 180, |x, _| {
+            image::Rgb(if (70..250).contains(&x) { RED } else { BLUE })
+        });
+        let mut file = Cursor::new(Vec::new());
+        wide.write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let (_, picture) = from_cover(file.get_ref()).unwrap();
+        assert_eq!(picture.dimensions(), (PICTURE_SIZE, PICTURE_SIZE));
+        assert!(picture.pixels().all(|p| p.0 == RED));
     }
 
     #[test]

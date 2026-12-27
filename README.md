@@ -40,14 +40,15 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 - **Verci-like motion.** The big-word styles follow what Verci's styles look like from the outside; the code and drawings are our own. `stack.rs` holds the shared timing: a word appears 0.1 s early, lands in about 0.12 s, and the one before it dims at once.
 - **Pictures that grow.** `scene.rs` has what Constellation, Branches and Web share: which lines belong to one picture, and words that shrink to a memory once they are sung. Their thin lines are drawn with Direct2D, below the words.
 - **Icons beside words.** `icons.rs` lists which English words get one and finds other forms of them ("stars", "dancing"). The icons are [Phosphor](https://phosphoricons.com) (MIT, `src-tauri/fonts/`), built into the program. Typing an icon's name in that font draws it.
+- **Pill.** One line beside the album cover, at the top center (`pill.rs`). It is as wide as the words so far and never wraps: a line that is wider than the screen shrinks instead. Every word pushes the pill a bit wider, softly and shortly before it is sung; these pushes overlap, so the pill flows. Its words move like Butter's, without the icons. While the black screen is on, the pill moves below the clock.
 - **Two delays.** "All songs" is for slow speakers such as Bluetooth and also holds back the beat; "this song" fixes mistimed lyrics.
 - **Black screen.** One black window over all monitors with the time and date, below the glow and the lyrics (`black.rs`). It works without music, too. It draws once a minute with GDI and moves a bit each time, so it doesn't burn in. A click, a key or switching to another app ends it; volume and media keys don't. It isn't remembered: nobody wants to start their PC into a black screen.
 - **One copy at a time.** Starting Afterglow again opens the settings of the copy that is running (a named event, `event.rs`). The first start opens them too, because Windows hides new tray icons.
 - **No playback controls.** Afterglow shows music, it doesn't control it. The player and the media keys already do.
 - **WebView2 on demand.** Settings load when opened and are gone when closed. The page is plain HTML, CSS and JavaScript in `ui/`, with no build step. It changes one setting at a time by its name in the settings file (`panel.rs`), and the overlay gets all of them as one `Config`.
 - **Beats from the bass.** The app listens to the PC's own sound output (WASAPI loopback, never the microphone), looks only at 42 to 167 Hz, and treats sudden rises as beats. Nothing is recorded. Any app's sound counts, not just the music player's.
-- **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::draw` waits for exactly the surfaces it is about to draw.
-- **Pacing.** Laptops with variable refresh composite unevenly (6 to 16 ms measured on a 165 Hz one). Lyrics draw on every tick and animate by time, so positions stay right. A longer frame queue only added frames that were never shown.
+- **Never present a surface that isn't ready.** It keeps a CPU core spinning. `Screen::wait` waits for all surfaces of a window, and each one remembers that it is ready until it is drawn.
+- **Pacing.** Laptops with variable refresh composite unevenly (6 to 16 ms measured on a 165 Hz one). Lyrics draw on every tick and animate by time, so positions stay right. That time is read after waiting for the tick; read before, motion was off by 4 ms in half of the frames and by 15 ms in some. A longer frame queue only added frames that were never shown.
 - **Idle means idle.** Paused, locked, display asleep or everything off: no audio capture, no rendering. After 20 seconds of that, the overlay windows and everything on the graphics card are let go as well, so the card can sleep.
 
 ## Player quirks (seen live)
@@ -76,3 +77,4 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 - [x] 5a: settings window, monitor picker, idle optimizations
 - [x] 5b: installer, one copy at a time, first start (instead of the Now Playing card)
 - [x] 6: black screen with date and time
+- [x] 7: Pill style with the album cover

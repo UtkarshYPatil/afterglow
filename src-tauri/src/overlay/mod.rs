@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
@@ -163,6 +164,7 @@ struct Wanted {
     playing: bool,
     /// Of the album.
     colors: [Color; 2],
+    cover: Option<Arc<RgbImage>>,
     lyrics: Option<Arc<Lyrics>>,
     clock: Option<SongClock>,
     config: Config,
@@ -192,6 +194,7 @@ impl Overlay {
             wanted: Mutex::new(Wanted {
                 playing: false,
                 colors: palette::DEFAULT,
+                cover: None,
                 lyrics: None,
                 clock: None,
                 config,
@@ -239,8 +242,10 @@ impl Overlay {
         self.update(|w| w.lyrics = lyrics);
     }
 
-    pub fn set_colors(&self, colors: [Color; 2]) {
-        self.update(|w| w.colors = colors);
+    /// The colors and a small, square picture of the album cover.
+    pub fn set_cover(&self, colors: [Color; 2], picture: Option<RgbImage>) {
+        let picture = picture.map(Arc::new);
+        self.update(|w| (w.colors, w.cover) = (colors, picture));
     }
 
     pub fn configure(&self, config: Config) {
@@ -396,8 +401,14 @@ impl Screen {
         })
     }
 
-    /// Sleeps until Windows can take a frame, then draws it. Does nothing, without waiting,
-    /// while there is nothing to show.
+    /// Sleeps until Windows can take the next frame. False if the monitor is asleep.
+    fn wait(&self, gpu: &Gpu) -> Result<bool> {
+        let glow = self.glow.iter().flat_map(|g| g.surfaces());
+        let lyrics = self.lyrics.iter().map(|l| l.surface());
+        gpu.wait_for(glow.chain(lyrics))
+    }
+
+    /// Draws a frame. Does nothing, without waiting, while there is nothing to show.
     fn draw(&mut self, tools: &Tools, frame: &Frame, visible: bool) -> Result<()> {
         let target = f32::from(u8::from(visible && frame.glow && self.glow.is_some()));
         self.glow_level = approach(self.glow_level, target, frame.step, FADE_TIME);
@@ -424,7 +435,6 @@ impl Screen {
             self.shown = true;
             self.window.raise();
         }
-        // Wait only for what gets drawn now: a signal that is used up without drawing never returns.
         let glow_surfaces = glow.iter().flat_map(|g| g.surfaces());
         let lyrics_surface = lyrics.iter().map(|l| l.surface());
         if !tools.gpu.wait_for(glow_surfaces.chain(lyrics_surface))? {
@@ -486,6 +496,11 @@ fn run(shared: &Shared) -> Result<()> {
     let mut next_check = last_frame;
 
     loop {
+        // Before looking at the clock, or things would move by the time since the frame before.
+        // Windows doesn't always take frames evenly, so that would show as jitter.
+        for screen in screens.iter().filter(|s| s.shown) {
+            screen.wait(&tools.gpu)?;
+        }
         window::pump_messages();
         // Compare, because Windows also sends these messages when nothing we use has changed.
         if window::take_displays_changed() && window::monitors() != connected {
@@ -564,7 +579,7 @@ fn run(shared: &Shared) -> Result<()> {
             screen.draw(&tools, &frame, visible)?;
         }
 
-        // While something is showing, drawing itself waits for the next frame.
+        // While something is showing, the next frame is waited for above.
         if screens.iter().any(|s| s.shown) {
             idle_since = None;
             continue;
@@ -613,6 +628,7 @@ impl Wanted {
             self.config.lyrics.clone()?,
             Song {
                 lyrics: self.lyrics.clone()?,
+                cover: self.cover.clone(),
                 time,
             },
         ))
@@ -682,6 +698,7 @@ mod tests {
         let wanted = |playing: bool, mode: Mode, lyrics: bool| Wanted {
             playing,
             colors: palette::DEFAULT,
+            cover: None,
             lyrics: lyrics.then(|| Arc::new(Lyrics { lines: Vec::new() })),
             clock: Some(SongClock::new(
                 &media::Clock {

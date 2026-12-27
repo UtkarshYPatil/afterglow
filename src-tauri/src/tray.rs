@@ -25,7 +25,7 @@ pub const MODES: [(Mode, &str); 4] = [
     (Mode::Idle, "Idle (very slow)"),
     (Mode::Off, "Off"),
 ];
-pub const STYLES: [(Style, &str); 17] = [
+pub const STYLES: [(Style, &str); 18] = [
     (Style::Ship, "Ship"),
     (Style::Fisheye, "Fisheye"),
     (Style::Visual, "Visual"),
@@ -43,6 +43,7 @@ pub const STYLES: [(Style, &str); 17] = [
     (Style::Record, "Record"),
     (Style::MagneticRose, "Magnetic rose"),
     (Style::Glass, "Minimal glass"),
+    (Style::Pill, "Pill"),
 ];
 
 /// What a menu entry does.

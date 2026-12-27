@@ -5,6 +5,10 @@ use std::{
     mem::ManuallyDrop,
 };
 
+use image::{
+    RgbImage,
+    imageops::{self, FilterType},
+};
 use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
@@ -93,6 +97,9 @@ pub struct Sprite {
     /// can't be told apart.
     pub letters: Vec<f32>,
 }
+
+/// A square picture, prepared for one size.
+pub struct Picture(ID2D1BitmapBrush1);
 
 /// Where to draw a sprite: its top-left corner, and its size around its center.
 #[derive(Clone, Copy)]
@@ -299,6 +306,33 @@ impl Ink {
         }
     }
 
+    pub fn picture(&self, image: &RgbImage, side: u32) -> Result<Picture> {
+        let side = side.max(1);
+        // Windows wants blue first.
+        let pixels: Vec<u8> = imageops::resize(image, side, side, FilterType::CatmullRom)
+            .pixels()
+            .flat_map(|pixel| {
+                let [r, g, b] = pixel.0;
+                [b, g, r, u8::MAX]
+            })
+            .collect();
+        let size = D2D_SIZE_U {
+            width: side,
+            height: side,
+        };
+        let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_NONE);
+        unsafe {
+            // SAFETY: there are `side` rows of `side` pixels with four bytes each. They are copied.
+            let data = Some(pixels.as_ptr().cast());
+            let bitmap = self
+                .context
+                .CreateBitmap(size, data, 4 * side, &properties)?;
+            Ok(Picture(
+                self.context.CreateBitmapBrush(&bitmap, None, None)?,
+            ))
+        }
+    }
+
     /// Places spread evenly over a word's letters, from its middle and from left to right. Waits
     /// for the graphics card, so call this only while preparing words.
     pub fn dots(&self, sprite: &Sprite, most: usize) -> Result<Vec<[f32; 2]>> {
@@ -471,6 +505,19 @@ impl Ink {
             self.brush.SetColor(&color(rgb, alpha));
             self.context
                 .FillRoundedRectangle(&rounded(area, radius), &self.brush);
+        }
+    }
+
+    /// Draws a picture with round corners. The area should be as large as the picture.
+    pub fn draw_picture(&self, picture: &Picture, area: D2D_RECT_F, radius: f32, alpha: f32) {
+        unsafe {
+            self.set_transform(Matrix3x2::identity());
+            picture
+                .0
+                .SetTransform(&Matrix3x2::translation(area.left, area.top));
+            picture.0.SetOpacity(alpha);
+            self.context
+                .FillRoundedRectangle(&rounded(area, radius), &picture.0);
         }
     }
 

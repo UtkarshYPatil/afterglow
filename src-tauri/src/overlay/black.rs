@@ -50,6 +50,8 @@ const DATE: Line = Line {
     font: w!("Segoe UI"),
     color: COLORREF(0xa0a0a0),
 };
+/// Where the clock ends, as a share of a monitor's height.
+pub const CLOCK_BOTTOM: f32 = DATE.top + DATE.size * 4.0 / 3.0;
 /// Every minute the text moves a bit, by this share of a monitor's width and in this many steps.
 /// On an OLED, it would burn in if it always stood still.
 const DRIFT: f32 = 0.002;

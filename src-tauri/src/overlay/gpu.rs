@@ -1,6 +1,9 @@
 //! The graphics device, and the surfaces Windows shows in the overlay windows.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::{
+    cell::Cell,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 
 use windows::{
     Win32::{
@@ -63,9 +66,17 @@ impl Gpu {
     /// Sleeps until Windows can take a frame for all of these surfaces. False if the monitor
     /// is asleep. Presenting a surface that isn't ready keeps a whole CPU core spinning.
     pub fn wait_for<'a>(&self, surfaces: impl Iterator<Item = &'a Surface>) -> Result<bool> {
-        let ready: Vec<_> = surfaces.map(|s| HANDLE(s.ready.as_raw_handle())).collect();
-        match unsafe { WaitForMultipleObjects(&ready, true, FRAME_TIMEOUT_MS) } {
-            WAIT_OBJECT_0 => Ok(true),
+        let surfaces: Vec<_> = surfaces.filter(|s| !s.is_ready.get()).collect();
+        if surfaces.is_empty() {
+            return Ok(true);
+        }
+        let signals = surfaces.iter().map(|s| HANDLE(s.ready.as_raw_handle()));
+        let signals: Vec<_> = signals.collect();
+        match unsafe { WaitForMultipleObjects(&signals, true, FRAME_TIMEOUT_MS) } {
+            WAIT_OBJECT_0 => {
+                surfaces.iter().for_each(|s| s.is_ready.set(true));
+                Ok(true)
+            }
             // Reports an error if the driver crashed or was updated, which also stops the signals.
             WAIT_TIMEOUT => unsafe { self.device.GetDeviceRemovedReason() }.map(|()| false),
             _ => Err(Error::from_thread()),
@@ -156,7 +167,8 @@ impl Layers {
             visual.SetOffsetX2(offset[0] as f32)?;
             visual.SetOffsetY2(offset[1] as f32)?;
             visual.SetContent(&surface.swap_chain)?;
-            self.root.AddVisual(&visual, true, None)?;
+            // Not above any other means at the bottom, so on top is not below any other.
+            self.root.AddVisual(&visual, false, None)?;
         }
         Ok(surface)
     }
@@ -176,8 +188,10 @@ pub struct Surface {
     pub offset: [u32; 2],
     pub size: [u32; 2],
     swap_chain: IDXGISwapChain2,
-    /// Signaled when Windows can take another frame.
+    /// Signaled once when Windows can take another frame.
     ready: OwnedHandle,
+    /// Whether that signal has come since the last frame.
+    is_ready: Cell<bool>,
 }
 
 impl Surface {
@@ -209,6 +223,7 @@ impl Surface {
                 size,
                 // SAFETY: Windows hands us this handle to own and close.
                 ready: OwnedHandle::from_raw_handle(swap_chain.GetFrameLatencyWaitableObject().0),
+                is_ready: Cell::new(false),
                 swap_chain,
             })
         }
@@ -232,6 +247,7 @@ impl Surface {
 
     /// Shows what was drawn. Call only after waiting for this surface.
     pub fn present(&self, vsyncs_per_frame: u32) -> Result<()> {
+        self.is_ready.set(false);
         unsafe { self.swap_chain.Present(vsyncs_per_frame, DXGI_PRESENT(0)) }.ok()
     }
 }

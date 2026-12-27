@@ -14,6 +14,7 @@ mod glass;
 mod icons;
 mod letters;
 mod magnet;
+mod pill;
 #[cfg(test)]
 mod preview;
 mod rows;
@@ -32,6 +33,7 @@ use std::{
     sync::Arc,
 };
 
+use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use windows::core::Result;
 
@@ -39,7 +41,7 @@ use super::{
     Tools, approach,
     dots::Dots,
     gpu::Surface,
-    ink::{Canvas, Font, Ink, Pose, Rgb, Sprite, WHITE},
+    ink::{Canvas, Font, Ink, Picture, Pose, Rgb, Sprite, WHITE},
     stage::{self, Stage},
     window,
 };
@@ -91,6 +93,8 @@ pub enum Style {
     CodestyleVisual,
     /// One quiet line on a translucent panel.
     Glass,
+    /// One line beside the album cover, at the top of the screen.
+    Pill,
     /// Every word is a star, and lines join them up.
     Constellation,
     /// Words grow on twigs from a line that draws itself.
@@ -121,6 +125,8 @@ pub struct Choice {
 #[derive(Clone)]
 pub struct Song {
     pub lyrics: Arc<Lyrics>,
+    /// The album cover, square and small.
+    pub cover: Option<Arc<RgbImage>>,
     /// Seconds into the song, with any delay already applied.
     pub time: f32,
 }
@@ -159,6 +165,8 @@ struct Frame<'a> {
     time: f32,
     level: f32,
     accents: [Rgb; 2],
+    /// The album cover, if the style asks for it and there is one.
+    cover: Option<&'a Picture>,
     lines: &'a [Line],
     /// Prepared words of every line a style may draw.
     blocks: &'a BTreeMap<usize, Block>,
@@ -249,6 +257,10 @@ trait Look {
     fn second_font(&self, _last: bool) -> Option<&Font> {
         None
     }
+    /// How large to prepare the album cover, in styles that show it.
+    fn cover_size(&self) -> Option<u32> {
+        None
+    }
     /// How many dots to make each word of, at most about.
     fn dots_per_word(&self) -> usize {
         0
@@ -277,6 +289,7 @@ pub struct LyricsLayer {
     look: Option<(Choice, Box<dyn Look>)>,
     song: Option<Song>,
     blocks: BTreeMap<usize, Block>,
+    cover: Option<(Arc<RgbImage>, Picture)>,
     visits: Vec<Visit>,
     level: f32,
     blank: bool,
@@ -298,6 +311,7 @@ impl LyricsLayer {
             look: None,
             song: None,
             blocks: BTreeMap::new(),
+            cover: None,
             visits: Vec::new(),
             level: 0.0,
             blank: true,
@@ -366,6 +380,7 @@ impl LyricsLayer {
                 Style::Branches => Box::new(branches::Branches::new(ink, stack_scale)?),
                 Style::Web => Box::new(web::Web::new(ink, stack_scale)?),
                 Style::Glass => Box::new(glass::Glass::new(ink, scale)?),
+                Style::Pill => Box::new(pill::Pill::new(ink, scale)?),
                 Style::Constellation => {
                     Box::new(constellation::Constellation::new(ink, stack_scale)?)
                 }
@@ -382,6 +397,7 @@ impl LyricsLayer {
             };
             self.look = Some((choice, look));
             self.blocks.clear();
+            self.cover = None;
         }
         self.song = Some(song);
         Ok(())
@@ -403,6 +419,7 @@ impl LyricsLayer {
         };
         let size = size.map(|v| v as f32);
         self.prepare_lines(ink, size[0])?;
+        self.prepare_cover(ink)?;
         let pointer = window::pointer();
         let pointer = std::array::from_fn(|i| pointer[i] - self.position[i]);
         let draw = || {
@@ -417,6 +434,7 @@ impl LyricsLayer {
                     time: song.time,
                     level: self.level,
                     accents: colors.map(accent),
+                    cover: self.cover.as_ref().map(|(_, picture)| picture),
                     lines: &song.lyrics.lines,
                     blocks: &self.blocks,
                     visits: &self.visits,
@@ -447,6 +465,20 @@ impl LyricsLayer {
                 let words = &song.lyrics.lines[i].words;
                 slot.insert(Block::new(ink, look.as_ref(), words, width)?);
             }
+        }
+        Ok(())
+    }
+
+    fn prepare_cover(&mut self, ink: &Ink) -> Result<()> {
+        let size = self.look.as_ref().and_then(|(_, look)| look.cover_size());
+        let cover = self.song.as_ref().and_then(|song| song.cover.as_ref());
+        let Some((size, cover)) = size.zip(cover) else {
+            self.cover = None;
+            return Ok(());
+        };
+        let ready = self.cover.as_ref().map(|(ready, _)| ready);
+        if !ready.is_some_and(|ready| Arc::ptr_eq(ready, cover)) {
+            self.cover = Some((cover.clone(), ink.picture(cover, size)?));
         }
         Ok(())
     }

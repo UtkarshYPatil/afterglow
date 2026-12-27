@@ -10,6 +10,10 @@ const COARSE_STEP: f64 = 1.0;
 const JUMP: f64 = 1.5;
 /// After a seek, players that report whole seconds may repeat positions from before it for a moment.
 const ECHO_TIME: Duration = Duration::from_millis(2500);
+/// Corrections up to this size are spread over the time below, both in seconds. Otherwise,
+/// everything that moves with the song would twitch.
+const SMALL: f64 = 0.25;
+const EASE_TIME: f64 = 0.5;
 
 #[derive(Clone, Copy)]
 struct Anchor {
@@ -28,6 +32,8 @@ impl Anchor {
 #[derive(Clone, Copy)]
 pub struct SongClock {
     anchor: Anchor,
+    /// How far ahead of the anchor we were when it was set. Shrinks to nothing.
+    ahead: f64,
     /// Where the song would be had the last seek not happened, and until when to expect echoes.
     before_seek: Option<(Anchor, Instant)>,
 }
@@ -36,22 +42,28 @@ impl SongClock {
     pub fn new(report: &Clock, now: Instant) -> Self {
         Self {
             anchor: anchor(report.position, report, now),
+            ahead: 0.0,
             before_seek: None,
         }
     }
 
     pub fn position(&self, now: Instant) -> f64 {
-        self.anchor.position(now)
+        let since = now.saturating_duration_since(self.anchor.at).as_secs_f64();
+        let left = 1.0 - (since / EASE_TIME).min(1.0);
+        self.anchor.position(now) + self.ahead * left * left * (3.0 - 2.0 * left)
     }
 
     /// Takes a new report into account, moving only as far as it proves us wrong.
     pub fn update(self, report: &Clock, now: Instant) -> Self {
-        let ours = self.position(now);
+        let ours = self.anchor.position(now);
         let earliest = report.position;
         let latest = earliest + if report.coarse { COARSE_STEP } else { 0.0 };
         if (earliest - JUMP..=latest + JUMP).contains(&ours) {
+            let position = ours.clamp(earliest, latest);
+            let ahead = self.position(now) - position;
             return Self {
-                anchor: anchor(ours.clamp(earliest, latest), report, now),
+                anchor: anchor(position, report, now),
+                ahead: if ahead.abs() <= SMALL { ahead } else { 0.0 },
                 ..self
             };
         }
@@ -62,11 +74,13 @@ impl SongClock {
         if is_echo {
             return Self {
                 anchor: anchor(ours, report, now),
+                ahead: self.position(now) - ours,
                 ..self
             };
         }
         Self {
             anchor: anchor(earliest, report, now),
+            ahead: 0.0,
             before_seek: Some((self.anchor, now + ECHO_TIME)),
         }
     }
@@ -126,6 +140,27 @@ mod tests {
         let clock = SongClock::new(&report(10.0, true, false), start);
         let clock = clock.update(&report(10.83, true, false), after(start, 1.0));
         assert!((clock.position(after(start, 2.0)) - 11.83).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spreads_small_corrections_so_that_nothing_twitches() {
+        let start = Instant::now();
+        for correction in [-0.2, 0.2] {
+            let mut clock = SongClock::new(&report(10.0, true, false), start);
+            let mut last = 10.0;
+            for frame in 1..=300 {
+                let time = f64::from(frame) * 0.01;
+                if frame == 100 || frame == 120 {
+                    // The second one comes while the first is still being spread.
+                    let new = 10.0 + time + correction * if frame == 100 { 0.5 } else { 1.0 };
+                    clock = clock.update(&report(new, true, false), after(start, time));
+                }
+                let position = clock.position(after(start, time));
+                assert!((0.0..0.02).contains(&(position - last)), "frame {frame}");
+                last = position;
+            }
+            assert!((last - 13.0 - correction).abs() < 1e-6);
+        }
     }
 
     #[test]
