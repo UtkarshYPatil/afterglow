@@ -4,7 +4,7 @@ A quiet Windows tray app that lights the screen edges and shows synced lyrics fo
 
 ## Install
 
-Run `Afterglow_1.2.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
+Run `Afterglow_1.2.1_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
 
 The installer isn't signed, so Windows may warn about an unknown publisher: **More info**, then **Run anyway**. Where Windows 11's Smart App Control is on, it blocks unsigned installers altogether.
 
