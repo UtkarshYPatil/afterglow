@@ -49,6 +49,7 @@ use crate::{
     lyrics::{Line, Lyrics, Word},
     palette::Color,
 };
+pub use block::is_rtl;
 use block::{Block, Placed};
 
 /// A line appears this long before it is sung, in seconds.

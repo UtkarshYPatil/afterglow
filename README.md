@@ -4,7 +4,7 @@ A quiet Windows tray app that lights the screen edges and shows synced lyrics fo
 
 ## Install
 
-Run `Afterglow_1.1.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
+Run `Afterglow_1.2.0_x64-setup.exe` (Windows 10 or 11, 64-bit; no administrator rights needed). Afterglow starts, opens its settings, and waits for music. Later, its icon next to the clock opens the menu.
 
 The installer isn't signed, so Windows may warn about an unknown publisher: **More info**, then **Run anyway**. Where Windows 11's Smart App Control is on, it blocks unsigned installers altogether.
 
@@ -33,7 +33,7 @@ After changing dependencies, run `python src-tauri/licenses.py`. It collects the
 
 - **Music only.** Any app in Windows' media controls counts, except known browsers and video apps (`sources.rs`). Windows' own "music or video" label can't be trusted: browsers label everything as music.
 - **Native overlay.** Edge glow and lyrics are drawn in Rust with Direct3D and Direct2D, in one click-through window per monitor. No browser engine runs during normal use.
-- **Lyrics from [LRCLIB](https://lrclib.net).** Each new song's title, artist, album and length are sent there once; the answer is saved on this PC. Many songs have word timing; for the rest, word times are estimated from line timing. Some uploads have a dash in place of every explicit word; `gaps.rs` puts those words back from the full text in the same file.
+- **Lyrics from [LRCLIB](https://lrclib.net).** Each new song's title, artist, album and length are sent there. Lyrics that are found are saved on this PC, so that song isn't asked for again; without a match, it is asked for again after a restart. Many songs have word timing; for the rest, word times are estimated from line timing. Some uploads have a dash in place of every explicit word; `gaps.rs` puts those words back from the full text in the same file.
 - **Styles draw from the song position alone** (`overlay/lyrics/`), so seeking or changing the delay can't leave an animation out of step. A new style is one file plus an entry in `Style` and the tray menu.
 - **Dots move themselves.** Record and Magnetic Rose are thousands of dots (`dots.rs`, shapes in `shapes.rs`). Each dot only knows where it lives, which word it joins and when; the graphics card works out the rest from the song position.
 - **Two ways to draw words.** `ink.rs` (Direct2D) draws flat text and shapes. `stage.rs` draws words as bendable grids on the graphics card, for styles that turn them in 3D or look through a lens. Direct2D still draws each word once, into the picture that both use.

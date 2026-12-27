@@ -10,10 +10,7 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
 };
@@ -24,8 +21,9 @@ pub use parse::is_unspaced;
 
 /// A new song's details arrive in pieces; wait for them to settle before asking.
 const SETTLE_TIME: Duration = Duration::from_millis(400);
+/// After a failure, such as without internet. Doubles each time, up to the longest.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_ATTEMPTS: u32 = 3;
+const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Players round song lengths differently.
 const SAME_LENGTH: f64 = 1.0;
 
@@ -65,85 +63,77 @@ impl Request {
     }
 }
 
-type Wanted = Arc<Mutex<Option<Request>>>;
-
 /// Looks up lyrics in the background.
-pub struct Lookup {
-    wanted: Wanted,
-    wake: Sender<()>,
+pub struct Lookup(Arc<Shared>);
+
+struct Shared {
+    /// What to look for now, with a number that no other request has.
+    wanted: Mutex<(u64, Option<Request>)>,
+    cache: PathBuf,
+    known_missing: Mutex<HashSet<PathBuf>>,
+    on_found: Box<dyn Fn(Arc<Lyrics>) + Send + Sync>,
 }
 
 impl Lookup {
     /// Calls `on_found` only while its song is still the one asked for.
-    pub fn start(cache: PathBuf, on_found: impl Fn(Arc<Lyrics>) + Send + 'static) -> Self {
-        let wanted = Wanted::default();
-        let (wake, woken) = mpsc::channel();
-        let for_thread = wanted.clone();
-        thread::spawn(move || work(&for_thread, &woken, &cache, on_found));
-        Self { wanted, wake }
+    pub fn start(cache: PathBuf, on_found: impl Fn(Arc<Lyrics>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Shared {
+            wanted: Mutex::default(),
+            cache,
+            known_missing: Mutex::default(),
+            on_found: Box::new(on_found),
+        }))
     }
 
     /// Returns false if this recording was already asked for.
     pub fn find(&self, track: &Track, duration: f64) -> bool {
-        let mut wanted = lock(&self.wanted);
-        if wanted.as_ref().is_some_and(|w| w.matches(track, duration)) {
+        let mut wanted = lock(&self.0.wanted);
+        if wanted
+            .1
+            .as_ref()
+            .is_some_and(|w| w.matches(track, duration))
+        {
             return false;
         }
-        *wanted = Some(Request {
+        let request = Request {
             track: track.clone(),
             duration,
-        });
-        // Fails only if the thread is gone, and then there are simply no lyrics.
-        let _ = self.wake.send(());
+        };
+        *wanted = (wanted.0 + 1, Some(request.clone()));
+        let (shared, number) = (self.0.clone(), wanted.0);
+        // One thread for each song: a slow answer must not hold up the next one.
+        thread::spawn(move || shared.work(&request, number));
         true
     }
 
     pub fn forget(&self) {
-        *lock(&self.wanted) = None;
+        lock(&self.0.wanted).1 = None;
     }
 }
 
-fn lock(wanted: &Wanted) -> std::sync::MutexGuard<'_, Option<Request>> {
-    wanted.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn work(wanted: &Wanted, woken: &Receiver<()>, cache: &Path, on_found: impl Fn(Arc<Lyrics>)) {
-    let mut known_missing = HashSet::new();
-    let mut attempts = 0;
-    loop {
-        if attempts == 0 {
-            if woken.recv().is_err() {
-                return;
-            }
-        } else {
-            // Try again after a while, or at once if there is a new song.
-            match woken.recv_timeout(RETRY_DELAY) {
-                Ok(()) => attempts = 0,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        }
+impl Shared {
+    /// Tries until it knows whether there are lyrics, or until they are no longer wanted.
+    fn work(&self, request: &Request, number: u64) {
+        let is_wanted = |wanted: &(u64, Option<Request>)| wanted.0 == number && wanted.1.is_some();
         thread::sleep(SETTLE_TIME);
-        while woken.try_recv().is_ok() {}
-        let Some(request) = lock(wanted).clone() else {
-            attempts = 0;
-            continue;
-        };
-        match look_up(&request, cache, &mut known_missing) {
-            Ok(lyrics) => {
-                attempts = 0;
-                let wanted = lock(wanted);
-                let still_wanted = wanted
-                    .as_ref()
-                    .is_some_and(|w| w.matches(&request.track, request.duration));
-                if let Some(lyrics) = lyrics.filter(|_| still_wanted) {
-                    on_found(Arc::new(lyrics));
+        let mut delay = RETRY_DELAY;
+        while is_wanted(&lock(&self.wanted)) {
+            match look_up(request, &self.cache, &self.known_missing) {
+                Ok(lyrics) => {
+                    let wanted = lock(&self.wanted);
+                    if let Some(lyrics) = lyrics.filter(|_| is_wanted(&wanted)) {
+                        (self.on_found)(Arc::new(lyrics));
+                    }
+                    return;
                 }
+                Err(e) => eprintln!("could not look up lyrics: {e}"),
             }
-            Err(e) => {
-                eprintln!("could not look up lyrics: {e}");
-                attempts = (attempts + 1) % MAX_ATTEMPTS;
-            }
+            thread::sleep(delay);
+            delay = (delay * 2).min(LONGEST_RETRY_DELAY);
         }
     }
 }
@@ -151,7 +141,7 @@ fn work(wanted: &Wanted, woken: &Receiver<()>, cache: &Path, on_found: impl Fn(A
 fn look_up(
     request: &Request,
     cache: &Path,
-    known_missing: &mut HashSet<PathBuf>,
+    known_missing: &Mutex<HashSet<PathBuf>>,
 ) -> Result<Option<Lyrics>, Box<dyn Error>> {
     let file = cache.join(file_name(request));
     let saved = fs::read_to_string(&file).ok();
@@ -159,20 +149,22 @@ fn look_up(
     {
         return Ok(record.lyrics());
     }
-    if known_missing.contains(&file) {
+    if lock(known_missing).contains(&file) {
         return Ok(None);
     }
-    let Some(record) = lrclib::find(&request.track, request.duration)? else {
-        known_missing.insert(file);
+    let Some(found) = lrclib::find(&request.track, request.duration)? else {
+        lock(known_missing).insert(file);
         return Ok(None);
     };
-    // shortcut: saved lyrics are never cleaned up (~30 KB a song), add a limit if that matters.
-    let saved =
-        fs::create_dir_all(cache).and_then(|()| fs::write(&file, serde_json::to_string(&record)?));
-    if let Err(e) = saved {
-        eprintln!("could not save lyrics for next time: {e}");
+    if found.is_final {
+        // shortcut: saved lyrics are never cleaned up (~30 KB a song), add a limit if that matters.
+        let saved = fs::create_dir_all(cache)
+            .and_then(|()| fs::write(&file, serde_json::to_string(&found.record)?));
+        if let Err(e) = saved {
+            eprintln!("could not save lyrics for next time: {e}");
+        }
     }
-    Ok(record.lyrics())
+    Ok(found.record.lyrics())
 }
 
 /// A stable name for a song, safe on any file system (64-bit FNV-1a hash).
@@ -220,6 +212,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_latest_song_is_answered() {
+        let cache = std::env::temp_dir().join(format!("afterglow-queue-{}", std::process::id()));
+        fs::create_dir_all(&cache).unwrap();
+        let saved =
+            |text: &str| format!(r#"{{"duration":200.0,"syncedLyrics":"[00:01.00]{text}"}}"#);
+        for title in ["First", "Second"] {
+            let file = cache.join(file_name(&request(title, 200.0)));
+            fs::write(file, saved(title)).unwrap();
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let lookup = Lookup::start(cache.clone(), move |lyrics| {
+            tell.send(lyrics.lines[0].words[0].text.clone()).unwrap();
+        });
+        // Skipped at once, so only the second one counts.
+        assert!(lookup.find(&request("First", 200.0).track, 200.0));
+        assert!(lookup.find(&request("Second", 200.0).track, 200.0));
+        assert!(!lookup.find(&request("Second", 200.0).track, 200.4));
+        let wait = Duration::from_secs(5);
+        assert_eq!(told.recv_timeout(wait).unwrap(), "Second");
+        // The same song again, as when it is repeated.
+        lookup.forget();
+        assert!(lookup.find(&request("First", 200.0).track, 200.0));
+        assert_eq!(told.recv_timeout(wait).unwrap(), "First");
+        assert!(told.recv_timeout(SETTLE_TIME * 2).is_err());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
     /// Needs the internet: cargo test -- --ignored
     #[test]
     #[ignore = "uses the network"]
@@ -235,12 +255,12 @@ mod tests {
             track,
             duration: 200.0,
         };
-        let first = look_up(&request, &cache, &mut HashSet::new())
+        let first = look_up(&request, &cache, &Mutex::default())
             .unwrap()
             .unwrap();
         assert!(first.lines.len() > 20 && first.lines[0].words.len() > 2);
         assert!(cache.join(file_name(&request)).exists());
-        let again = look_up(&request, &cache, &mut HashSet::new())
+        let again = look_up(&request, &cache, &Mutex::default())
             .unwrap()
             .unwrap();
         assert_eq!(first.lines.len(), again.lines.len());

@@ -161,7 +161,9 @@ impl Store {
 }
 
 fn load(file: &Path) -> io::Result<Settings> {
-    Ok(serde_json::from_str(&fs::read_to_string(file)?)?)
+    let text = fs::read_to_string(file)?;
+    // Some editors put an invisible mark at the beginning.
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
 }
 
 /// Writes a new file and swaps it in, so a crash can't leave half a file.
@@ -256,6 +258,8 @@ mod tests {
                 ..Settings::default()
             }
         );
+        fs::write(&file, "\u{feff}{\"delay\": 7}").unwrap();
+        assert_eq!(Store::open(file.clone()).get().delay, 7);
         // Ship took Kinetic's place, and Codestyle Typewriter's.
         fs::write(&file, r#"{"style": "kinetic"}"#).unwrap();
         assert_eq!(Store::open(file.clone()).get().style, Style::Ship);

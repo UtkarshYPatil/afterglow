@@ -20,7 +20,10 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::gpu::{Gpu, Surface, created};
+use super::{
+    gpu::{Gpu, Surface, created},
+    lyrics::is_rtl,
+};
 
 /// As shown on screen, 0 to 1.
 pub type Rgb = [f32; 3];
@@ -237,12 +240,19 @@ impl Ink {
         text: &str,
         format: &IDWriteTextFormat,
     ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        let from_right = text.contains(is_rtl);
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
             let layout = self
                 .fonts
                 .CreateTextLayout(&text, format, UNLIMITED, UNLIMITED)?;
+            if from_right {
+                // Otherwise, a comma at the end would come out at the beginning.
+                layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                // Here, this means at the left, where all other words are, too.
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            }
             layout.GetMetrics(&mut metrics)?;
             Ok((layout, metrics))
         }

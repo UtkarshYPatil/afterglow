@@ -53,8 +53,16 @@ impl Record {
     }
 }
 
+pub struct Found {
+    pub record: Record,
+    /// Whether a later search could not find anything better.
+    pub is_final: bool,
+}
+
 /// None if the library has no timed lyrics for this recording.
-pub fn find(track: &Track, duration: f64) -> Result<Option<Record>> {
+pub fn find(track: &Track, duration: f64) -> Result<Option<Found>> {
+    let found =
+        |record: Option<Record>, is_final| Ok(record.map(|record| Found { record, is_final }));
     let exact = get(
         "get",
         &[
@@ -66,7 +74,7 @@ pub fn find(track: &Track, duration: f64) -> Result<Option<Record>> {
     )?;
     let exact: Option<Record> = exact.map(|body| serde_json::from_str(&body)).transpose()?;
     if exact.as_ref().is_some_and(|r| r.has_word_sync) {
-        return Ok(exact);
+        return found(exact, true);
     }
     // Another upload of the same recording may have word timing, or be the only match.
     let query = [
@@ -81,10 +89,10 @@ pub fn find(track: &Track, duration: f64) -> Result<Option<Record>> {
     let similar = match similar {
         Ok(records) => records.unwrap_or_default(),
         // Line timing now beats word timing maybe later.
-        Err(_) if exact.as_ref().is_some_and(Record::has_timing) => return Ok(exact),
+        Err(_) if exact.as_ref().is_some_and(Record::has_timing) => return found(exact, false),
         Err(e) => return Err(e),
     };
-    Ok(best(exact.into_iter().chain(similar), duration))
+    found(best(exact.into_iter().chain(similar), duration), true)
 }
 
 /// Prefers word timing, then the closest length.
@@ -106,10 +114,13 @@ fn simple_title(title: &str) -> &str {
 }
 
 fn first_artist(artist: &str) -> &str {
-    artist
-        .split([',', '&'])
-        .next()
-        .map(str::trim)
+    // Has the same length, so places in it are places in the original, too.
+    let lowercase = artist.to_ascii_lowercase();
+    let end = [",", "&", " feat.", " feat ", " ft.", " ft "]
+        .iter()
+        .filter_map(|mark| lowercase.find(mark))
+        .min();
+    Some(artist[..end.unwrap_or(artist.len())].trim())
         .filter(|a| !a.is_empty())
         .unwrap_or(artist)
 }
@@ -210,6 +221,10 @@ mod tests {
         assert_eq!(simple_title(" (Intro)"), " (Intro)");
         assert_eq!(first_artist("The Weeknd & Anitta"), "The Weeknd");
         assert_eq!(first_artist("Solo"), "Solo");
+        assert_eq!(first_artist("Beyoncé Feat. Someone"), "Beyoncé");
+        assert_eq!(first_artist("Someone ft. Other, Third"), "Someone");
+        assert_eq!(first_artist("Left Feature"), "Left Feature");
+        assert_eq!(first_artist("& Sons"), "& Sons");
     }
 
     #[test]

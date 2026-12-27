@@ -117,12 +117,14 @@ impl Wall {
 
     fn draw_line(&self, frame: &Frame, line: usize, middle: f32) {
         let em = self.font.size;
-        let away = (middle - frame.size[1] / 2.0).abs() / em;
+        let block = &frame.blocks[&line];
+        // Lines of several rows count from closer to their edge, or they would fade while sung.
+        let taller = (block.height / em - LINE).max(0.0) / 2.0;
+        let away = (middle - frame.size[1] / 2.0).abs() / em - taller;
         let alpha = frame.presence() * smooth((REACH - away) / FADE_LENGTH);
         if alpha <= 0.0 {
             return;
         }
-        let block = &frame.blocks[&line];
         let width = (WIDTH * em).min(frame.size[0] * self.layout().max_width);
         let left = (frame.size[0] - width) / 2.0;
         for shadow in [true, false] {

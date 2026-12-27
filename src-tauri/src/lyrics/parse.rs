@@ -138,6 +138,14 @@ pub fn lrc(text: &str) -> Option<Lyrics> {
         stamped.extend(stamps.into_iter().map(|s| (s, words)));
     }
     stamped.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Some files have a translation below each line, at the same time. Only one can be shown.
+    stamped.dedup_by(|later, first| {
+        let is_same = later.0 == first.0;
+        if is_same && first.1.is_empty() {
+            first.1 = later.1;
+        }
+        is_same
+    });
     let lines = stamped.iter().enumerate().map(|(i, (start, text))| {
         estimated_line(text, *start, stamped.get(i + 1).map(|next| next.0))
     });
@@ -252,6 +260,15 @@ pub fn finish(mut lines: Vec<Line>) -> Option<Lyrics> {
 mod tests {
     use super::*;
 
+    /// The first word of every line, and when the line starts.
+    fn lines(lyrics: &Lyrics) -> Vec<(&str, f32)> {
+        lyrics
+            .lines
+            .iter()
+            .map(|l| (l.words[0].text.as_str(), l.start))
+            .collect()
+    }
+
     fn words(line: &Line) -> Vec<(&str, f32, f32, bool)> {
         line.words
             .iter()
@@ -323,11 +340,8 @@ mod tests {
     fn limits_absurdly_long_lines_and_words() {
         let many = lrc(&format!("[00:01.00]{}", "word ".repeat(5000))).unwrap();
         assert_eq!(many.lines[0].words.len(), MAX_WORDS_PER_LINE);
-        let repeated = lrc(&format!(
-            "{}{}",
-            "[00:01.00]".repeat(100_000),
-            "word ".repeat(200_000)
-        ));
+        let stamps: String = (0..100_000).map(|n| format!("[00:01.{n:05}]")).collect();
+        let repeated = lrc(&format!("{stamps}{}", "word ".repeat(200_000)));
         assert_eq!(repeated.unwrap().lines.len(), MAX_LINES);
         let long = lrc(&format!("[00:01.00]{}", "é".repeat(5000))).unwrap();
         assert_eq!(
@@ -379,6 +393,15 @@ mod tests {
         let lyrics = lrc("[00:10.00][01:00.00]Chorus\n[00:30.00]Verse").unwrap();
         let starts: Vec<_> = lyrics.lines.iter().map(|l| l.start).collect();
         assert_eq!(starts, [10.0, 30.0, 60.0]);
+    }
+
+    #[test]
+    fn shows_only_the_first_of_two_lines_at_the_same_time() {
+        let lyrics =
+            lrc("[00:01.00]Hola amigo\n[00:01.00]Hello friend\n[00:03.00]\n[00:03.00]Si").unwrap();
+        let first: Vec<_> = lines(&lyrics);
+        assert_eq!(first, [("Hola", 1.0), ("Si", 3.0)]);
+        assert!(lyrics.lines[0].end > 1.5);
     }
 
     #[test]

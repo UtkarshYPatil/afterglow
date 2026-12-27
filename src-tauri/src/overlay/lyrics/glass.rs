@@ -5,7 +5,7 @@ use windows::{
     core::Result,
 };
 
-use super::{CROSSFADE, Font, Frame, Ink, Layout, Look, ease_out, mix, progress, smooth};
+use super::{CROSSFADE, Font, Frame, Ink, Layout, Look, ease_out, is_rtl, mix, progress, smooth};
 use crate::overlay::ink::{Rgb, WHITE};
 
 const FONT_SIZE: f32 = 34.0;
@@ -48,7 +48,7 @@ impl Glass {
         }
         let em = self.font.size;
         let [width, height] = [size[0] + 1.8 * em, size[1] + 0.9 * em];
-        let middle = [frame.size[0] / 2.0, self.middle(frame)];
+        let middle = [frame.size[0] / 2.0, self.middle(frame, size[1])];
         let area = D2D_RECT_F {
             left: middle[0] - width / 2.0,
             top: middle[1] - height / 2.0,
@@ -72,8 +72,10 @@ impl Glass {
         );
     }
 
-    fn middle(&self, frame: &Frame) -> f32 {
-        frame.size[1] * 0.74
+    /// Long lines move up, so that their last row stays in sight.
+    fn middle(&self, frame: &Frame, height: f32) -> f32 {
+        let lowest = frame.size[1] - height / 2.0 - 0.45 * self.font.size;
+        (frame.size[1] * 0.74).min(lowest)
     }
 }
 
@@ -100,21 +102,22 @@ impl Look for Glass {
             let alpha = entering * smooth((visit.left - 0.1) / 0.15) * frame.level;
             let left = ((frame.size[0] - block.width) / 2.0).round();
             let slide = (1.0 - entering) * 0.2 * self.font.size;
-            let top = self.middle(frame) - block.height / 2.0 + slide;
+            let top = self.middle(frame, block.height) - block.height / 2.0 + slide;
             for (word, placed) in frame.lines[visit.line].words.iter().zip(&block.words) {
                 let pose = placed.at(left, top, 1.0);
                 let sung = progress(word, frame.time);
-                frame
-                    .ink
-                    .draw_part(&placed.sprite, pose, WHITE, alpha, 0.0, sung);
-                frame.ink.draw_part(
-                    &placed.sprite,
-                    pose,
-                    WHITE,
-                    alpha * WAITING_ALPHA,
-                    sung,
-                    1.0,
-                );
+                let part = |alpha, from, to| {
+                    frame
+                        .ink
+                        .draw_part(&placed.sprite, pose, WHITE, alpha, from, to);
+                };
+                if placed.text.contains(is_rtl) {
+                    part(alpha, 1.0 - sung, 1.0);
+                    part(alpha * WAITING_ALPHA, 0.0, 1.0 - sung);
+                } else {
+                    part(alpha, 0.0, sung);
+                    part(alpha * WAITING_ALPHA, sung, 1.0);
+                }
             }
         }
     }
