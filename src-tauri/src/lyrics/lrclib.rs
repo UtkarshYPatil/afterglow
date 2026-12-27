@@ -10,7 +10,7 @@ use windows::{
 };
 use windows_future::{AsyncOperationWithProgressCompletedHandler, IAsyncOperationWithProgress};
 
-use super::{Lyrics, parse};
+use super::{Lyrics, gaps, parse};
 use crate::media::Track;
 
 const SERVER: &str = "https://lrclib.net/api";
@@ -41,9 +41,15 @@ impl Record {
 
     pub fn lyrics(&self) -> Option<Lyrics> {
         let by_word = self.lyricsfile.as_deref().filter(|_| self.has_word_sync);
-        by_word
+        let lyrics = by_word
             .and_then(parse::lyricsfile)
-            .or_else(|| parse::lrc(self.synced_lyrics.as_deref()?))
+            .or_else(|| parse::lrc(self.synced_lyrics.as_deref()?))?;
+        let Some(text) = self.lyricsfile.as_deref().and_then(parse::plain_text) else {
+            return Some(lyrics);
+        };
+        let mut lines = lyrics.lines;
+        gaps::fill(&mut lines, &text);
+        parse::finish(lines)
     }
 }
 
@@ -213,6 +219,26 @@ mod tests {
             ..record(200.0, true)
         };
         assert_eq!(broken.lyrics().unwrap().lines[0].words.len(), 2);
+    }
+
+    #[test]
+    fn puts_censored_words_back_with_and_without_word_timing() {
+        let file = "lines:\n- text: What the -\n  start_ms: 1000\n  words:\n  - text: 'What '\n    start_ms: 1000\n  - text: the -\n    start_ms: 1500\nplain: |-\n  What the hell\n  Oh damn";
+        for by_word in [true, false] {
+            let record = Record {
+                synced_lyrics: Some("[00:01.00]What the -\n[00:03.00]Oh -".into()),
+                lyricsfile: Some(file.into()),
+                ..record(200.0, by_word)
+            };
+            let lines = record.lyrics().unwrap().lines;
+            let last_words = lines.iter().map(|l| l.words.last().unwrap().text.as_str());
+            let expected: &[&str] = if by_word {
+                &["the hell"]
+            } else {
+                &["hell", "damn"]
+            };
+            assert_eq!(last_words.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]

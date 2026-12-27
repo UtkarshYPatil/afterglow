@@ -66,6 +66,15 @@ pub fn lyricsfile(yaml: &str) -> Option<Lyrics> {
     finish(lines.collect())
 }
 
+/// The whole text without timing, which LRCLIB's own format can hold as well.
+pub fn plain_text(yaml: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct File {
+        plain: Option<String>,
+    }
+    serde_saphyr::from_str::<File>(yaml).ok()?.plain
+}
+
 fn timed_line(line: &FileLine, words: &[FileWord], start: f32, end: Option<f32>) -> Line {
     let mut rest = line.text.as_str();
     let mut result: Vec<Word> = Vec::with_capacity(words.len());
@@ -221,7 +230,8 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
-fn finish(mut lines: Vec<Line>) -> Option<Lyrics> {
+/// Drops what can't be seen, and whatever goes beyond the limits above.
+pub fn finish(mut lines: Vec<Line>) -> Option<Lyrics> {
     lines.truncate(MAX_LINES);
     for line in &mut lines {
         let mut letters = 0;

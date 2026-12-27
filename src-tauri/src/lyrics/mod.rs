@@ -1,6 +1,7 @@
 //! Timed lyrics: finding them, storing them, and knowing where in the song we are.
 
 mod clock;
+mod gaps;
 mod lrclib;
 mod parse;
 
